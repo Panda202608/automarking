@@ -4,6 +4,8 @@ import pandas as pd
 import json
 import os
 import io
+import threading
+import time
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
@@ -48,7 +50,32 @@ GEMINI_KEY_FILE = os.path.join(DATA_DIR, "gemini_key.json")
 st.set_page_config(page_title="共通テスト採点・集計システム", layout="wide")
 
 # ---------------------------------------------------------
-# 無操作・タブ放置時にWebSocket通信を完全破棄＆確実再接続する仕組み
+# サーバー側：6分間まったく操作がなければプロセスを終了して課金を止める
+# ---------------------------------------------------------
+@st.cache_resource
+def start_server_idle_watchdog():
+    state = {"last_active": time.time()}
+    IDLE_LIMIT_SEC = 6 * 60  # 6分間無操作でサーバープロセスを終了
+
+    def watchdog_loop():
+        while True:
+            time.sleep(15)
+            if time.time() - state["last_active"] >= IDLE_LIMIT_SEC:
+                try:
+                    with FileLock(LOCK_FILE, timeout=5):
+                        os._exit(0)
+                except Exception:
+                    os._exit(0)
+
+    t = threading.Thread(target=watchdog_loop, daemon=True)
+    t.start()
+    return state
+
+_server_state = start_server_idle_watchdog()
+_server_state["last_active"] = time.time()
+
+# ---------------------------------------------------------
+# クライアント側：無操作・タブ放置時に通信完全遮断＆確実再接続する仕組み
 # ---------------------------------------------------------
 components.html(
     """
