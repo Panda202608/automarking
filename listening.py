@@ -19,6 +19,33 @@ JST = ZoneInfo("Asia/Tokyo")
 def get_jst_now_str(fmt='%Y-%m-%d %H:%M:%S'):
     return datetime.now(JST).strftime(fmt)
 
+ZEN_TO_HAN_TRANS = str.maketrans("０１２３４５６７８９ ", "0123456789 ")
+
+def to_halfwidth_str(val):
+    if val is None:
+        return ""
+    return str(val).translate(ZEN_TO_HAN_TRANS).strip()
+
+def normalize_manual_answer(raw_val, max_opt=9):
+    """手動入力された解答文字列の全角数字・空白を半角に変換し、(正規化後の値, エラー有無) を返す"""
+    s = to_halfwidth_str(raw_val)
+    if s == "":
+        return "未マーク/無効", False
+    if s.isdigit():
+        num = int(s)
+        if 0 <= num <= max_opt:
+            return num, False
+    return s, True
+
+def normalize_admin_answer(raw_val, max_opt=9):
+    """管理者用の正答直接入力文字列の全角数字・空白を半角に変換し、(整数値またはNone, エラー有無) を返す"""
+    s = to_halfwidth_str(raw_val)
+    if s.isdigit():
+        num = int(s)
+        if 0 <= num <= max_opt:
+            return num, False
+    return None, True
+
 try:
     import google.generativeai as genai
     HAS_GENAI = True
@@ -342,6 +369,13 @@ def clamp_session_int(key, min_val, max_val, default_val):
             st.session_state[key] = safe_default
     return safe_default
 
+def set_admin_answer_state(tid, q_k, val):
+    """管理者画面の正答ステート（マスター値・ラジオボタン・テキスト入力）を一括同期する"""
+    int_val = int(val)
+    st.session_state[f"ans_{tid}_{q_k}"] = int_val
+    st.session_state[f"ans_radio_{tid}_{q_k}"] = int_val
+    st.session_state[f"ans_text_{tid}_{q_k}"] = str(int_val)
+
 def sync_sections_to_session(test_id, sections_list, max_q):
     """大問区切りの設定値をセッションステートに同期する（※必ずウィジェット描画前にのみ呼ぶ）"""
     t_key = str(test_id).zfill(2)
@@ -544,6 +578,11 @@ def clear_image_session_cache():
     for k in ["uploaded_image", "debug_main", "img_exam", "img_q1", "img_q2"]:
         if k in st.session_state:
             st.session_state[k] = None
+    for i in range(1, 51):
+        for prefix in ("manual_ans_Q", "manual_radio_Q"):
+            mk = f"{prefix}{i}"
+            if mk in st.session_state:
+                del st.session_state[mk]
 
 # --- テスト設定CSV エクスポート・インポート用関数 ---
 def export_test_settings_csv(test_id):
@@ -1271,8 +1310,18 @@ if mode == "生徒用":
                     st.session_state.step = 1
                     st.rerun()
 
+            manual_input_style = "🔘 ラジオボタン（タップで選択）"
             if is_manual:
-                st.info("✍️ **手動入力モード**：下の「TEST ID」と「STUDENT ID」を入力し、各問の解答を選択してください。")
+                manual_input_style = st.radio(
+                    "入力方法の切り替え",
+                    ["🔘 ラジオボタン（タップで選択）", "⌨️ 数字を直接入力（全角も自動変換）"],
+                    horizontal=True,
+                    key="manual_input_style"
+                )
+                if "ラジオボタン" in manual_input_style:
+                    st.info(f"✍️ **ラジオボタン入力**：下の「TEST ID」と「STUDENT ID」を入力し、各問の番号（`0`〜`{NUM_OPTS}`）をタップして選択してください（未解答は「未」のままにします）。")
+                else:
+                    st.info(f"✍️ **直接入力モード**：下の「TEST ID」と「STUDENT ID」を入力し、各問の解答番号（`0`〜`{NUM_OPTS}`）を入力してください。全角数字で入力しても自動的に半角に変換されます（空欄は未解答になります）。")
             else:
                 with st.expander("🔍 デバッグ画像（検出範囲と読み取り位置）", expanded=True):
                     for l in st.session_state.get("logs", []): st.info(l)
@@ -1298,9 +1347,9 @@ if mode == "生徒用":
             with c_id2:
                 student_id_val = st.text_input("STUDENT ID (年・組・番・号: 3101〜3645)", value=raw_student_id)
 
-            clean_tid = str(test_id_val).strip()
+            clean_tid = to_halfwidth_str(test_id_val)
             norm_tid = clean_tid.zfill(2) if clean_tid.isdigit() else clean_tid
-            clean_sid = str(student_id_val).strip()
+            clean_sid = to_halfwidth_str(student_id_val)
             norm_sid = clean_sid.zfill(4) if clean_sid.isdigit() else clean_sid
 
             validation_errors = []
@@ -1335,32 +1384,93 @@ if mode == "生徒用":
 
             st.markdown("---")
             options = list(range(0, NUM_OPTS + 1)) + ["未マーク/無効", "重複マーク"]
+            radio_options = ["未"] + list(range(0, NUM_OPTS + 1))
             final_answers = {}
+            invalid_manual_qs = []
 
-            col_left, col_right = st.columns(2)
-            with col_left:
-                st.markdown("##### ◀ 解答欄 (問1 〜 問25)")
-                for i in range(1, min(26, current_test_max_q + 1)):
-                    q_key = f'Q{i}'
+            if is_manual and ("ラジオボタン" in manual_input_style):
+                def render_student_radio_row(q_num):
+                    q_key = f'Q{q_num}'
                     curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                    idx = options.index(curr) if curr in options else len(options) - 2
-                    q_c1, q_c2 = st.columns([1, 2])
-                    q_c1.write(f"**問 {i}**")
-                    final_answers[q_key] = q_c2.selectbox(f"問{i}", options=options, index=idx, key=f"sel_{q_key}", label_visibility="collapsed")
-            with col_right:
+                    default_idx = radio_options.index(curr) if curr in radio_options else 0
+                    q_c1, q_c2 = st.columns([0.8, 5.2])
+                    q_c1.write(f"**問 {q_num}**")
+                    picked = q_c2.radio(
+                        f"問{q_num}",
+                        options=radio_options,
+                        index=default_idx,
+                        horizontal=True,
+                        key=f"manual_radio_{q_key}",
+                        label_visibility="collapsed"
+                    )
+                    val = "未マーク/無効" if picked == "未" else int(picked)
+                    st.session_state.recognized_answers[q_key] = val
+                    st.session_state[f"manual_ans_{q_key}"] = "" if val == "未マーク/無効" else str(val)
+                    final_answers[q_key] = val
+
+                st.markdown("##### 📝 解答欄 (問1 〜 問25)")
+                for i in range(1, min(26, current_test_max_q + 1)):
+                    render_student_radio_row(i)
+
                 if current_test_max_q >= 26:
-                    st.markdown(f"##### ▶ 解答欄 (問26 〜 問{current_test_max_q})")
+                    st.markdown("---")
+                    st.markdown(f"##### 📝 解答欄 (問26 〜 問{current_test_max_q})")
                     for i in range(26, current_test_max_q + 1):
-                        q_key = f'Q{i}'
+                        render_student_radio_row(i)
+            else:
+                def render_answer_input_row(q_num):
+                    q_key = f'Q{q_num}'
+                    q_c1, q_c2 = st.columns([1, 2])
+                    q_c1.write(f"**問 {q_num}**")
+                    if is_manual:
+                        curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
+                        init_txt = str(curr) if isinstance(curr, int) else ""
+                        raw_in = q_c2.text_input(
+                            f"問{q_num}",
+                            value=init_txt,
+                            max_chars=2,
+                            placeholder=f"0〜{NUM_OPTS}",
+                            key=f"manual_ans_{q_key}",
+                            label_visibility="collapsed"
+                        )
+                        norm_val, is_err = normalize_manual_answer(raw_in, NUM_OPTS)
+                        final_answers[q_key] = norm_val
+                        if is_err:
+                            invalid_manual_qs.append(f"問{q_num}（「{raw_in}」）")
+                        else:
+                            st.session_state.recognized_answers[q_key] = norm_val
+                            st.session_state[f"manual_radio_{q_key}"] = "未" if norm_val == "未マーク/無効" else int(norm_val)
+                    else:
                         curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
                         idx = options.index(curr) if curr in options else len(options) - 2
-                        q_c1, q_c2 = st.columns([1, 2])
-                        q_c1.write(f"**問 {i}**")
-                        final_answers[q_key] = q_c2.selectbox(f"問{i}", options=options, index=idx, key=f"sel_{q_key}", label_visibility="collapsed")
+                        final_answers[q_key] = q_c2.selectbox(
+                            f"問{q_num}",
+                            options=options,
+                            index=idx,
+                            key=f"sel_{q_key}",
+                            label_visibility="collapsed"
+                        )
+
+                col_left, col_right = st.columns(2)
+                with col_left:
+                    st.markdown("##### ◀ 解答欄 (問1 〜 問25)")
+                    for i in range(1, min(26, current_test_max_q + 1)):
+                        render_answer_input_row(i)
+                with col_right:
+                    if current_test_max_q >= 26:
+                        st.markdown(f"##### ▶ 解答欄 (問26 〜 問{current_test_max_q})")
+                        for i in range(26, current_test_max_q + 1):
+                            render_answer_input_row(i)
+
+            if invalid_manual_qs:
+                st.error(
+                    f"❌ **解答の入力エラー**: 次の設問に `0`〜`{NUM_OPTS}` 以外の文字が入力されています → {', '.join(invalid_manual_qs)}"
+                )
 
             st.markdown("---")
 
             has_valid_ids = (len(validation_errors) == 0)
+            has_valid_answers = (len(invalid_manual_qs) == 0)
             is_duplicate = check_duplicate_submission(norm_tid, norm_sid) if has_valid_ids else False
             confirm_overwrite = True
 
@@ -1380,9 +1490,11 @@ if mode == "生徒用":
                     st.session_state.step = 1
                     st.rerun()
             with col_bot_btn2:
-                can_submit = has_valid_ids and (not is_duplicate or confirm_overwrite)
+                can_submit = has_valid_ids and has_valid_answers and (not is_duplicate or confirm_overwrite)
                 if not has_valid_ids:
                     st.info("👆 上部のエラー（TEST ID または STUDENT ID）を正しく修正すると確定ボタンが押せるようになります。")
+                elif not has_valid_answers:
+                    st.info(f"👆 解答欄に `0`〜`{NUM_OPTS}` 以外の文字が入っています。修正すると確定ボタンが押せるようになります。")
                 elif is_duplicate and not confirm_overwrite:
                     st.info("👆 上書き保存する場合は、上の「はい、既に保存されている採点結果を上書きします」にチェックを入れてください。")
 
@@ -1963,7 +2075,7 @@ elif mode == "管理者用":
             st.session_state[f"cfg_total_sc_{target_test_id}"] = t_total_score
             for i in range(1, 51):
                 q_k = f'Q{i}'
-                st.session_state[f"ans_{target_test_id}_{q_k}"] = loaded_ans.get(q_k, 1)
+                set_admin_answer_state(target_test_id, q_k, loaded_ans.get(q_k, 1))
                 st.session_state[f"pts_{target_test_id}_{q_k}"] = loaded_pts.get(q_k, 2)
 
         st.info(f"現在 **TEST ID: {target_test_id}** の正答・配点を設定・編集しています。")
@@ -2052,7 +2164,7 @@ elif mode == "管理者用":
                                 if q_k in extracted_ans:
                                     val = int(extracted_ans[q_k])
                                     if 0 <= val <= NUM_OPTS:
-                                        st.session_state[f"ans_{target_test_id}_{q_k}"] = val
+                                        set_admin_answer_state(target_test_id, q_k, val)
 
                             st.session_state[f"ai_ans_notice_{target_test_id}"] = msg
                             st.rerun()
@@ -2344,50 +2456,121 @@ elif mode == "管理者用":
                                 st.session_state[f"pts_{target_test_id}_{q_k}"] = int(bulk_pts)
                         st.success(f"問{bulk_start}〜問{bulk_end}を {bulk_pts}点 に設定しました！（最後に下の「一括保存」を押してください）")
                         st.rerun()
-        
+
+        admin_ans_input_style = st.radio(
+            "正答の入力方法の切り替え",
+            ["🔘 ラジオボタン（タップで選択）", "⌨️ 数字を直接入力（全角も自動変換）"],
+            horizontal=True,
+            key=f"admin_ans_input_style_{target_test_id}"
+        )
+
         current_answers = load_answer_key(target_test_id, t_max_q)
         current_points = load_points_key(target_test_id, t_max_q)
         options = list(range(0, NUM_OPTS + 1))
         new_answers = {}
         new_points = {}
+        invalid_admin_ans_qs = []
 
-        col_a_l, col_a_r = st.columns(2)
-        with col_a_l:
-            st.markdown("###### ◀ 問 1 〜 25")
-            for i in range(1, min(26, t_max_q + 1)):
-                q_k = f'Q{i}'
+        if "ラジオボタン" in admin_ans_input_style:
+            def render_admin_radio_row(q_num):
+                q_k = f'Q{q_num}'
                 curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
                 idx = options.index(curr_ans_val) if curr_ans_val in options else 0
-                
-                q_c1, q_c2, q_c3 = st.columns([1, 2, 2])
-                q_c1.write(f"**問 {i}**")
-                new_answers[q_k] = q_c2.selectbox(f"正答_問{i}", options=options, index=idx, key=f"ans_{target_test_id}_{q_k}", label_visibility="collapsed")
-                
-                if i in special_q_set:
+
+                q_c1, q_c2, q_c3 = st.columns([0.8, 4.2, 1.2])
+                q_c1.write(f"**問 {q_num}**")
+                picked_ans = q_c2.radio(
+                    f"正答_問{q_num}",
+                    options=options,
+                    index=idx,
+                    horizontal=True,
+                    key=f"ans_radio_{target_test_id}_{q_k}",
+                    label_visibility="collapsed"
+                )
+                picked_int = int(picked_ans)
+                st.session_state[f"ans_{target_test_id}_{q_k}"] = picked_int
+                st.session_state[f"ans_text_{target_test_id}_{q_k}"] = str(picked_int)
+                new_answers[q_k] = picked_int
+
+                if q_num in special_q_set:
                     q_c3.caption("🔒 特殊ルール対象")
                     new_points[q_k] = 0
                 else:
                     init_pt = int(st.session_state.get(f"pts_{target_test_id}_{q_k}", current_points.get(q_k, 2)))
-                    new_points[q_k] = q_c3.number_input(f"配点_問{i}", min_value=0, max_value=50, value=init_pt, step=1, key=f"pts_{target_test_id}_{q_k}", label_visibility="collapsed")
+                    new_points[q_k] = q_c3.number_input(
+                        f"配点_問{q_num}",
+                        min_value=0,
+                        max_value=50,
+                        value=init_pt,
+                        step=1,
+                        key=f"pts_{target_test_id}_{q_k}",
+                        label_visibility="collapsed"
+                    )
 
-        with col_a_r:
+            st.markdown("###### 📝 問 1 〜 25（左：正答 / 右：配点）")
+            for i in range(1, min(26, t_max_q + 1)):
+                render_admin_radio_row(i)
+
             if t_max_q >= 26:
-                st.markdown(f"###### ▶ 問 26 〜 {t_max_q}")
+                st.markdown("---")
+                st.markdown(f"###### 📝 問 26 〜 {t_max_q}（左：正答 / 右：配点）")
                 for i in range(26, t_max_q + 1):
-                    q_k = f'Q{i}'
-                    curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
-                    idx = options.index(curr_ans_val) if curr_ans_val in options else 0
-                    
-                    q_c1, q_c2, q_c3 = st.columns([1, 2, 2])
-                    q_c1.write(f"**問 {i}**")
-                    new_answers[q_k] = q_c2.selectbox(f"正答_問{i}", options=options, index=idx, key=f"ans_{target_test_id}_{q_k}", label_visibility="collapsed")
-                    
-                    if i in special_q_set:
-                        q_c3.caption("🔒 特殊ルール対象")
-                        new_points[q_k] = 0
-                    else:
-                        init_pt = int(st.session_state.get(f"pts_{target_test_id}_{q_k}", current_points.get(q_k, 2)))
-                        new_points[q_k] = q_c3.number_input(f"配点_問{i}", min_value=0, max_value=50, value=init_pt, step=1, key=f"pts_{target_test_id}_{q_k}", label_visibility="collapsed")
+                    render_admin_radio_row(i)
+        else:
+            def render_admin_text_row(q_num):
+                q_k = f'Q{q_num}'
+                curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
+
+                q_c1, q_c2, q_c3 = st.columns([1, 2, 2])
+                q_c1.write(f"**問 {q_num}**")
+                raw_ans_in = q_c2.text_input(
+                    f"正答_問{q_num}",
+                    value=str(curr_ans_val),
+                    max_chars=2,
+                    placeholder=f"0〜{NUM_OPTS}",
+                    key=f"ans_text_{target_test_id}_{q_k}",
+                    label_visibility="collapsed"
+                )
+                parsed_int, is_err = normalize_admin_answer(raw_ans_in, NUM_OPTS)
+                if is_err:
+                    invalid_admin_ans_qs.append(f"問{q_num}（「{raw_ans_in}」）")
+                    new_answers[q_k] = curr_ans_val
+                else:
+                    st.session_state[f"ans_{target_test_id}_{q_k}"] = parsed_int
+                    st.session_state[f"ans_radio_{target_test_id}_{q_k}"] = parsed_int
+                    new_answers[q_k] = parsed_int
+
+                if q_num in special_q_set:
+                    q_c3.caption("🔒 特殊ルール対象")
+                    new_points[q_k] = 0
+                else:
+                    init_pt = int(st.session_state.get(f"pts_{target_test_id}_{q_k}", current_points.get(q_k, 2)))
+                    new_points[q_k] = q_c3.number_input(
+                        f"配点_問{q_num}",
+                        min_value=0,
+                        max_value=50,
+                        value=init_pt,
+                        step=1,
+                        key=f"pts_{target_test_id}_{q_k}",
+                        label_visibility="collapsed"
+                    )
+
+            col_a_l, col_a_r = st.columns(2)
+            with col_a_l:
+                st.markdown("###### ◀ 問 1 〜 25")
+                for i in range(1, min(26, t_max_q + 1)):
+                    render_admin_text_row(i)
+
+            with col_a_r:
+                if t_max_q >= 26:
+                    st.markdown(f"###### ▶ 問 26 〜 {t_max_q}")
+                    for i in range(26, t_max_q + 1):
+                        render_admin_text_row(i)
+
+        if invalid_admin_ans_qs:
+            st.error(
+                f"❌ **正答の入力エラー**: 次の設問に `0`〜`{NUM_OPTS}` 以外の文字が入力されています → {', '.join(invalid_admin_ans_qs)}"
+            )
 
         calculated_total = sum(new_points.values()) + sum(get_rule_max_points(r) for r in current_rules)
 
@@ -2398,7 +2581,9 @@ elif mode == "管理者用":
             st.success(f"✅ **配点合計チェックOK**: 設定されている配点合計は **{calculated_total} 点** です。")
 
         if st.button(f"TEST ID [{target_test_id}] の設定を一括保存する", type="primary", use_container_width=True):
-            if calculated_total != t_total_score:
+            if invalid_admin_ans_qs:
+                st.error(f"❌ 正答欄に `0`〜`{NUM_OPTS}` 以外の文字が入っています。修正してから保存してください。")
+            elif calculated_total != t_total_score:
                 st.error("❌ 配点の合計が目標満点と一致していません。")
             else:
                 save_answer_key(target_test_id, new_answers)
