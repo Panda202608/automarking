@@ -263,6 +263,26 @@ st.markdown("""
         font-weight: 700;
         color: #0c4a6e;
     }
+    /* 手動入力欄の「問1」とラジオボタンを近づける調整 */
+    div[data-testid="stHorizontalBlock"] {
+        gap: 0.25rem !important;
+        align-items: center;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] {
+        gap: 0.45rem !important;
+        flex-wrap: wrap;
+    }
+    div[data-testid="stRadio"] > div[role="radiogroup"] label {
+        margin-right: 0.1rem !important;
+        padding-right: 0.1rem !important;
+    }
+    .q-label-compact {
+        font-weight: 700;
+        font-size: 0.98rem;
+        white-space: nowrap;
+        padding-top: 0.1rem;
+        margin: 0;
+    }
 </style>
 """, unsafe_allow_html=True)
 
@@ -1281,7 +1301,7 @@ if mode == "生徒用":
                     key="manual_input_style"
                 )
                 if "ラジオボタン" in manual_input_style:
-                    st.info(f"✍️ **ラジオボタン入力**：下の「TEST ID」と「STUDENT ID」を入力し、各問の番号（`0`〜`{NUM_OPTS}`）をタップして選択してください（未解答は「未」のままにします）。")
+                    st.info(f"✍️ **ラジオボタン入力**：下の「TEST ID」と「STUDENT ID」を入力し、各問の番号（`1`〜`{NUM_OPTS}`）をタップして選択してください（未解答は「未」のままにします）。")
                 else:
                     st.info(f"✍️ **直接入力モード**：下の「TEST ID」と「STUDENT ID」を入力し、各問の解答番号（`0`〜`{NUM_OPTS}`）を入力してください。全角数字で入力しても自動的に半角に変換されます（空欄は未解答になります）。")
             else:
@@ -1346,7 +1366,7 @@ if mode == "生徒用":
 
             st.markdown("---")
             options = list(range(0, NUM_OPTS + 1)) + ["未マーク/無効", "重複マーク"]
-            radio_options = ["未"] + list(range(0, NUM_OPTS + 1))
+            radio_options = list(range(1, NUM_OPTS + 1)) + ["未"]
             final_answers = {}
             invalid_manual_qs = []
 
@@ -1354,9 +1374,9 @@ if mode == "生徒用":
                 def render_student_radio_row(q_num):
                     q_key = f'Q{q_num}'
                     curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                    default_idx = radio_options.index(curr) if curr in radio_options else 0
-                    q_c1, q_c2 = st.columns([0.8, 5.2])
-                    q_c1.write(f"**問 {q_num}**")
+                    default_idx = radio_options.index(curr) if curr in radio_options else radio_options.index("未")
+                    q_c1, q_c2 = st.columns([0.42, 5.58], gap="small")
+                    q_c1.markdown(f'<div class="q-label-compact">問{q_num}</div>', unsafe_allow_html=True)
                     picked = q_c2.radio(
                         f"問{q_num}",
                         options=radio_options,
@@ -1401,7 +1421,7 @@ if mode == "生徒用":
                             invalid_manual_qs.append(f"問{q_num}（「{raw_in}」）")
                         else:
                             st.session_state.recognized_answers[q_key] = norm_val
-                            st.session_state[f"manual_radio_{q_key}"] = "未" if norm_val == "未マーク/無効" else int(norm_val)
+                            st.session_state[f"manual_radio_{q_key}"] = int(norm_val) if (isinstance(norm_val, int) and norm_val in radio_options) else "未"
                     else:
                         curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
                         idx = options.index(curr) if curr in options else len(options) - 2
@@ -1638,14 +1658,13 @@ if mode == "生徒用":
                     ])
                     st.dataframe(rate_df, hide_index=True, height=280)
 
-            st.markdown("---")
-            st.write("**【設問別 正誤一覧】**")
-            
             df_all = safe_read_csv(DATA_FILE)
             question_acc = {}
+            submitter_count = 0
             if not df_all.empty and 'TEST ID' in df_all.columns:
                 df_all['TEST ID'] = df_all['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
                 df_test = df_all[df_all['TEST ID'] == test_id]
+                submitter_count = len(df_test)
                 if not df_test.empty:
                     for i in range(1, t_max_q + 1):
                         q = f'Q{i}'
@@ -1653,6 +1672,48 @@ if mode == "生徒用":
                         if corr_col in df_test.columns:
                             acc = pd.to_numeric(df_test[corr_col], errors='coerce').mean() * 100
                             question_acc[q] = acc
+
+            # 提出者が10人以上の時のみ「要注意問題」欄を表示
+            if submitter_count >= 10:
+                st.markdown("---")
+                st.markdown("##### ⚠️ 要注意問題（全体の正答率が80%以上であなたが間違えた問題）")
+                caution_items = []
+                for item in results_list:
+                    q = item['問題']
+                    status = item['判定']
+                    acc = question_acc.get(q, 0.0)
+                    if (status == '✕' or status == '×') and acc >= 80.0:
+                        q_num_int = int(q.replace('Q', '')) if q.replace('Q', '').isdigit() else 999
+                        caution_items.append({
+                            '問題': q,
+                            '全体正答率': f"{acc:.1f}%",
+                            'あなたの解答': item['あなたのマーク'],
+                            '正解': item['正解'],
+                            '_acc_num': acc,
+                            '_q_num': q_num_int
+                        })
+                if caution_items:
+                    caution_items.sort(key=lambda x: (-x['_acc_num'], x['_q_num']))
+                    caution_df = pd.DataFrame([
+                        {
+                            '問題': x['問題'],
+                            '全体正答率': x['全体正答率'],
+                            'あなたの解答': x['あなたの解答'],
+                            '正解': x['正解']
+                        }
+                        for x in caution_items
+                    ])
+                    st.warning(f"多くの受験者が正解している問題（正答率80%以上）のうち、**{len(caution_df)} 問** でミスがあります。優先的に復習しましょう！")
+                    st.dataframe(
+                        caution_df.style.apply(lambda row: ['background-color: #ffebee; color: #b71c1c; font-weight: bold'] * len(row), axis=1),
+                        hide_index=True,
+                        use_container_width=True
+                    )
+                else:
+                    st.success("🎉 全体の正答率が80%以上の問題で間違えたものはありませんでした！")
+
+            st.markdown("---")
+            st.write("**【設問別 正誤一覧】**")
             
             def highlight_rows(row):
                 q = row['問題']
@@ -1660,7 +1721,7 @@ if mode == "生徒用":
                 acc = question_acc.get(q, 0.0)
                 
                 if status == '✕' or status == '×':
-                    if acc > 80.0:
+                    if acc >= 80.0:
                         return ['background-color: #ffebee; color: #b71c1c'] * len(row)
                     else:
                         return ['background-color: #fff9c4; color: #f57f17'] * len(row)
@@ -2439,8 +2500,8 @@ elif mode == "管理者用":
                 curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
                 idx = options.index(curr_ans_val) if curr_ans_val in options else 0
 
-                q_c1, q_c2, q_c3 = st.columns([0.8, 4.2, 1.2])
-                q_c1.write(f"**問 {q_num}**")
+                q_c1, q_c2, q_c3 = st.columns([0.45, 4.55, 1.0], gap="small")
+                q_c1.markdown(f'<div class="q-label-compact">問{q_num}</div>', unsafe_allow_html=True)
                 picked_ans = q_c2.radio(
                     f"正答_問{q_num}",
                     options=options,
