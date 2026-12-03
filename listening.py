@@ -77,12 +77,12 @@ GEMINI_KEY_FILE = os.path.join(DATA_DIR, "gemini_key.json")
 st.set_page_config(page_title="共通テスト採点・集計システム", layout="wide")
 
 # ---------------------------------------------------------
-# サーバー側：6分間まったく操作がなければプロセスを終了して課金を止める
+# サーバー側：5分間まったく操作がなければプロセスを終了して課金を止める
 # ---------------------------------------------------------
 @st.cache_resource
 def start_server_idle_watchdog():
     state = {"last_active": time.time()}
-    IDLE_LIMIT_SEC = 6 * 60  # 6分間無操作でサーバープロセスを終了
+    IDLE_LIMIT_SEC = 5 * 60  # 5分間無操作でサーバープロセスを終了
 
     def watchdog_loop():
         while True:
@@ -102,7 +102,7 @@ _server_state = start_server_idle_watchdog()
 _server_state["last_active"] = time.time()
 
 # ---------------------------------------------------------
-# クライアント側：無操作・タブ放置時に通信完全遮断＆確実再接続する仕組み
+# クライアント側：無操作・タブ放置時にページを完全アンロードしてWebSocketを閉じる
 # ---------------------------------------------------------
 components.html(
     """
@@ -118,55 +118,15 @@ components.html(
         }
         const targetDoc = targetWin.document;
 
-        const ACTIVE_TIMEOUT_MS = 5 * 60 * 1000;   // 表示中の無操作タイムアウト: 5分
-        const HIDDEN_TIMEOUT_MS = 2 * 60 * 1000;   // 別タブ・画面ロック時のタイムアウト: 2分
+        const ACTIVE_TIMEOUT_MS = 4 * 60 * 1000;   // 表示中の無操作タイムアウト: 4分
+        const HIDDEN_TIMEOUT_MS = 90 * 1000;       // 別タブ・画面ロック時のタイムアウト: 90秒
 
-        if (targetWin._strictDisconnectInitialized) {
+        if (targetWin._strictUnloadInitialized) {
             return;
         }
-        targetWin._strictDisconnectInitialized = true;
+        targetWin._strictUnloadInitialized = true;
         targetWin._isTimedOut = false;
         targetWin._lastActivityTime = Date.now();
-        targetWin._trackedSockets = new Set();
-
-        // 既存・新規のWebSocket通信をすべて捕捉し、タイムアウト後は即座に遮断する
-        const origSend = targetWin.WebSocket.prototype.send;
-        targetWin.WebSocket.prototype.send = function(data) {
-            if (targetWin._isTimedOut) {
-                try { this.close(1000, "Idle timeout"); } catch (e) {}
-                return;
-            }
-            targetWin._trackedSockets.add(this);
-            return origSend.apply(this, arguments);
-        };
-
-        const OrigWS = targetWin.WebSocket;
-        targetWin.WebSocket = function(url, protocols) {
-            if (targetWin._isTimedOut) {
-                throw new Error("Session timed out");
-            }
-            const ws = protocols ? new OrigWS(url, protocols) : new OrigWS(url);
-            targetWin._trackedSockets.add(ws);
-            return ws;
-        };
-        targetWin.WebSocket.prototype = OrigWS.prototype;
-
-        // タイムアウト後のヘルスチェック・再接続(fetch / XHR)もすべて遮断する
-        const origFetch = targetWin.fetch;
-        targetWin.fetch = function() {
-            if (targetWin._isTimedOut) {
-                return Promise.reject(new Error("Session timed out"));
-            }
-            return origFetch.apply(this, arguments);
-        };
-
-        const origXHROpen = targetWin.XMLHttpRequest.prototype.open;
-        targetWin.XMLHttpRequest.prototype.open = function() {
-            if (targetWin._isTimedOut) {
-                throw new Error("Session timed out");
-            }
-            return origXHROpen.apply(this, arguments);
-        };
 
         function disconnectSession() {
             if (targetWin._isTimedOut) return;
@@ -176,15 +136,12 @@ components.html(
                 targetWin.clearInterval(targetWin._watchdogInterval);
             }
 
-            // 1. 捕捉済みの全WebSocketを切断
-            targetWin._trackedSockets.forEach(ws => {
-                try { ws.close(1000, "Idle timeout"); } catch (e) {}
-            });
+            // 1. Streamlit内部の再接続タイマーを含め、全タイマーを停止
+            for (let i = 1; i < 20000; i++) {
+                try { targetWin.clearTimeout(i); } catch (e) {}
+                try { targetWin.clearInterval(i); } catch (e) {}
+            }
 
-            // 2. 進行中の通信・読み込みを停止
-            try { targetWin.stop(); } catch (e) {}
-
-            // 3. キャッシュを回避して確実にフルリロードする再接続用URLを生成
             const baseUrl = (targetWin.location.origin && targetWin.location.origin !== "null")
                 ? (targetWin.location.origin + targetWin.location.pathname)
                 : targetWin.location.href.split("?")[0].split("#")[0];
@@ -195,34 +152,39 @@ components.html(
                 .replace(/</g, "&lt;")
                 .replace(/>/g, "&gt;");
 
-            // 4. StreamlitのReactルートを削除して再描画を停止し、切断画面を表示
+            const offlineHtml = `<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>自動切断しました</title>
+</head>
+<body style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
+  <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
+    <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
+    <p style="color: #475569; line-height: 1.6;">一定時間操作がなかったため、サーバーとの通信を完全に終了しました。</p>
+    <a href="${safeReconnectUrl}" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem;">
+      再接続する
+    </a>
+  </div>
+</body>
+</html>`;
+
+            // 2. ページ自体をローカルBlob画面へ遷移させ、ブラウザのWebSocketを完全に閉じる
+            try {
+                const blob = new targetWin.Blob([offlineHtml], { type: "text/html;charset=utf-8" });
+                const blobUrl = targetWin.URL.createObjectURL(blob);
+                targetWin.location.replace(blobUrl);
+                return;
+            } catch (e) {}
+
+            // フォールバック
+            try { targetWin.stop(); } catch (e) {}
             const rootEl = targetDoc.getElementById("root");
             if (rootEl) {
                 try { rootEl.remove(); } catch (e) {}
             }
-
-            targetDoc.body.style.margin = "0";
-            targetDoc.body.style.padding = "0";
-            targetDoc.body.style.background = "#f8fafc";
-            targetDoc.body.innerHTML = `
-<div style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
-  <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
-    <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
-    <p style="color: #475569; line-height: 1.6;">一定時間操作がなかったため、サーバーとの通信を完全に終了しました。</p>
-    <a id="am-reconnect-btn" href="${safeReconnectUrl}" target="_top" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem; cursor: pointer;">
-      再接続する
-    </a>
-  </div>
-</div>`;
-
-            // 5. 標準リンク遷移に加えて、親ウィンドウ側から直接クリック時の強制遷移を登録
-            const btn = targetDoc.getElementById("am-reconnect-btn");
-            if (btn) {
-                btn.addEventListener("click", function(e) {
-                    e.preventDefault();
-                    targetWin.location.assign(reconnectUrl);
-                });
-            }
+            targetDoc.body.innerHTML = offlineHtml;
         }
 
         function recordActivity() {
@@ -249,7 +211,7 @@ components.html(
             if (elapsed >= limit) {
                 disconnectSession();
             }
-        }, 10000);
+        }, 5000);
     })();
     </script>
     """,
