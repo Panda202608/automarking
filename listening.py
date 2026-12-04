@@ -102,132 +102,168 @@ _server_state = start_server_idle_watchdog()
 _server_state["last_active"] = time.time()
 
 # ---------------------------------------------------------
-# サーバー側：個別セッションの5分間無操作チェック（操作があれば自動延長）
+# 5分間無操作時の自動切断処理（生徒用・教員用は有効／管理者用は除外）
 # ---------------------------------------------------------
 IDLE_TIMEOUT_SEC = 5 * 60  # 5分（300秒）
 
-if st.session_state.get("idle_timed_out", False):
-    st.warning("⏱️ 5分間操作がなかったため、自動切断しました。")
-    st.info("再度利用する場合は、ブラウザの更新（再読み込み）ボタンを押してください。")
-    st.stop()
+def enforce_server_idle_timeout(is_admin_exempt: bool = False):
+    """サーバー側：個別セッションの5分間無操作チェック（管理者用は除外、操作があれば自動延長）"""
+    prev_exempt = st.session_state.get("prev_is_admin_exempt", False)
+    st.session_state["prev_is_admin_exempt"] = is_admin_exempt
 
-_now_ts = time.time()
-if "last_user_action_ts" not in st.session_state:
-    st.session_state["last_user_action_ts"] = _now_ts
-else:
-    if _now_ts - st.session_state["last_user_action_ts"] >= IDLE_TIMEOUT_SEC:
-        st.session_state.clear()
-        st.session_state["idle_timed_out"] = True
-        st.rerun()
-    # 5分以内の操作であれば時刻を更新（セッション延長）
-    st.session_state["last_user_action_ts"] = _now_ts
+    if is_admin_exempt:
+        st.session_state.pop("idle_timed_out", None)
+        st.session_state["last_user_action_ts"] = time.time()
+        return
 
-# ---------------------------------------------------------
-# クライアント側：5分間無操作時にWebSocketを閉じて確実に切断画面へ切り替える
-# （操作があればタイマー延長、スリープ・別タブ放置後も5分経過で即切断）
-# ---------------------------------------------------------
-components.html(
-    """
-    <script>
-    (function() {
-        let targetWin = window;
-        try {
-            if (window.parent && window.parent.document) {
-                targetWin = window.parent;
-            }
-        } catch (e) {
-            targetWin = window;
-        }
-        const targetDoc = targetWin.document;
+    # 管理者用から生徒用・教員用に切り替えた直後はタイマーをリセット
+    if prev_exempt and not is_admin_exempt:
+        st.session_state.pop("idle_timed_out", None)
+        st.session_state["last_user_action_ts"] = time.time()
+        return
 
-        const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 無操作タイムアウト: 5分（操作があれば延長）
+    if st.session_state.get("idle_timed_out", False):
+        st.warning("⏱️ 5分間操作がなかったため、自動切断しました。")
+        st.info("再度利用する場合は、ブラウザの更新（再読み込み）ボタンを押してください。")
+        st.stop()
 
-        if (targetWin._strictIdleUnloadInitialized) {
-            return;
-        }
-        targetWin._strictIdleUnloadInitialized = true;
-        targetWin._isTimedOut = false;
-        targetWin._lastActivityTime = Date.now();
+    now_ts = time.time()
+    if "last_user_action_ts" not in st.session_state:
+        st.session_state["last_user_action_ts"] = now_ts
+    else:
+        if now_ts - st.session_state["last_user_action_ts"] >= IDLE_TIMEOUT_SEC:
+            st.session_state.clear()
+            st.session_state["idle_timed_out"] = True
+            st.rerun()
+        # 5分以内の操作であれば時刻を更新（セッション延長）
+        st.session_state["last_user_action_ts"] = now_ts
 
-        function disconnectSession() {
-            if (targetWin._isTimedOut) return;
-            targetWin._isTimedOut = true;
+def render_client_idle_watchdog(is_admin_exempt: bool = False):
+    """クライアント側：5分間無操作時にWebSocketを閉じて確実に切断画面へ切り替える（管理者用は除外）"""
+    exempt_js = "true" if is_admin_exempt else "false"
+    components.html(
+        f"""
+        <script>
+        (function() {{
+            let targetWin = window;
+            try {{
+                if (window.parent && window.parent.document) {{
+                    targetWin = window.parent;
+                }}
+            }} catch (e) {{
+                targetWin = window;
+            }}
+            const targetDoc = targetWin.document;
+            const isAdminExempt = {exempt_js};
+            const IDLE_TIMEOUT_MS = {IDLE_TIMEOUT_SEC} * 1000; // 無操作タイムアウト: 5分（操作があれば延長）
 
-            if (targetWin._watchdogInterval) {
-                targetWin.clearInterval(targetWin._watchdogInterval);
-            }
+            function disconnectSession() {{
+                if (targetWin._isTimedOut || targetWin._adminExempt) return;
+                targetWin._isTimedOut = true;
 
-            // 1. Streamlit内部の再接続タイマーを含め、全タイマーを停止
-            for (let i = 1; i < 30000; i++) {
-                try { targetWin.clearTimeout(i); } catch (e) {}
-                try { targetWin.clearInterval(i); } catch (e) {}
-            }
+                if (targetWin._watchdogInterval) {{
+                    targetWin.clearInterval(targetWin._watchdogInterval);
+                    targetWin._watchdogInterval = null;
+                }}
 
-            // 2. 進行中の通信・WebSocket再接続を停止
-            try { targetWin.stop(); } catch (e) {}
+                // 1. Streamlit内部の再接続タイマーを含め、全タイマーを停止
+                for (let i = 1; i < 30000; i++) {{
+                    try {{ targetWin.clearTimeout(i); }} catch (e) {{}}
+                    try {{ targetWin.clearInterval(i); }} catch (e) {{}}
+                }}
 
-            const baseUrl = (targetWin.location.origin && targetWin.location.origin !== "null")
-                ? (targetWin.location.origin + targetWin.location.pathname)
-                : targetWin.location.href.split("?")[0].split("#")[0];
-            const reconnectUrl = baseUrl + "?reconnect=" + Date.now();
-            const safeReconnectUrl = reconnectUrl
-                .replace(/&/g, "&amp;")
-                .replace(/"/g, "&quot;")
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;");
+                // 2. 進行中の通信・WebSocket再接続を停止
+                try {{ targetWin.stop(); }} catch (e) {{}}
 
-            // 3. Streamlitの画面要素を削除し、スマホでも確実に表示される切断画面に置き換える
-            const rootEl = targetDoc.getElementById("root");
-            if (rootEl) {
-                try { rootEl.remove(); } catch (e) {}
-            }
+                const baseUrl = (targetWin.location.origin && targetWin.location.origin !== "null")
+                    ? (targetWin.location.origin + targetWin.location.pathname)
+                    : targetWin.location.href.split("?")[0].split("#")[0];
+                const reconnectUrl = baseUrl + "?reconnect=" + Date.now();
+                const safeReconnectUrl = reconnectUrl
+                    .replace(/&/g, "&amp;")
+                    .replace(/"/g, "&quot;")
+                    .replace(/</g, "&lt;")
+                    .replace(/>/g, "&gt;");
 
-            targetDoc.body.style.margin = "0";
-            targetDoc.body.style.background = "#f8fafc";
-            targetDoc.body.innerHTML = `
-            <div style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
-              <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
-                <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
-                <p style="color: #475569; line-height: 1.6;">5分間操作がなかったため、サーバーとの通信を終了しました。</p>
-                <a href="${safeReconnectUrl}" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem;">
-                  再接続する
-                </a>
-              </div>
-            </div>`;
-        }
+                // 3. Streamlitの画面要素を削除し、スマホでも確実に表示される切断画面に置き換える
+                const rootEl = targetDoc.getElementById("root");
+                if (rootEl) {{
+                    try {{ rootEl.remove(); }} catch (e) {{}}
+                }}
 
-        function checkIdleExpired() {
-            if (targetWin._isTimedOut) return true;
-            if (Date.now() - targetWin._lastActivityTime >= IDLE_TIMEOUT_MS) {
-                disconnectSession();
-                return true;
-            }
-            return false;
-        }
+                targetDoc.body.style.margin = "0";
+                targetDoc.body.style.background = "#f8fafc";
+                targetDoc.body.innerHTML = `
+                <div style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
+                  <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
+                    <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
+                    <p style="color: #475569; line-height: 1.6;">5分間操作がなかったため、サーバーとの通信を終了しました。</p>
+                    <a href="${{safeReconnectUrl}}" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem;">
+                      再接続する
+                    </a>
+                  </div>
+                </div>`;
+            }}
 
-        function recordActivity() {
-            // 操作検知時、先に5分経過していないか確認（スリープ復帰直後のタップで延長されるのを防止）
-            if (checkIdleExpired()) return;
-            targetWin._lastActivityTime = Date.now();
-        }
+            function checkIdleExpired() {{
+                if (targetWin._isTimedOut || targetWin._adminExempt) return true;
+                if (Date.now() - targetWin._lastActivityTime >= IDLE_TIMEOUT_MS) {{
+                    disconnectSession();
+                    return true;
+                }}
+                return false;
+            }}
 
-        // 操作があればタイマーを延長
-        ['mousedown', 'touchstart', 'keydown', 'scroll', 'click', 'input', 'change'].forEach(evt => {
-            targetDoc.addEventListener(evt, recordActivity, { passive: true, capture: true });
-        });
+            function recordActivity() {{
+                if (targetWin._adminExempt) {{
+                    targetWin._lastActivityTime = Date.now();
+                    return;
+                }}
+                // 操作検知時、先に5分経過していないか確認（スリープ復帰直後のタップで延長されるのを防止）
+                if (checkIdleExpired()) return;
+                targetWin._lastActivityTime = Date.now();
+            }}
 
-        // スリープ解除・タブ復帰時に即座に5分経過をチェック
-        targetDoc.addEventListener('visibilitychange', checkIdleExpired);
-        targetWin.addEventListener('focus', checkIdleExpired);
-        targetWin.addEventListener('pageshow', checkIdleExpired);
+            // リスナーは初回のみ登録
+            if (!targetWin._strictIdleListenersBound) {{
+                targetWin._strictIdleListenersBound = true;
+                targetWin._isTimedOut = false;
+                targetWin._lastActivityTime = Date.now();
 
-        // 3秒ごとに無操作時間を監視
-        targetWin._watchdogInterval = targetWin.setInterval(checkIdleExpired, 3000);
-    })();
-    </script>
-    """,
-    height=0,
-)
+                ['mousedown', 'touchstart', 'keydown', 'scroll', 'click', 'input', 'change'].forEach(evt => {{
+                    targetDoc.addEventListener(evt, recordActivity, {{ passive: true, capture: true }});
+                }});
+
+                targetDoc.addEventListener('visibilitychange', checkIdleExpired);
+                targetWin.addEventListener('focus', checkIdleExpired);
+                targetWin.addEventListener('pageshow', checkIdleExpired);
+            }}
+
+            // 管理者用モード（認証済み）は自動切断を無効化
+            if (isAdminExempt) {{
+                targetWin._adminExempt = true;
+                targetWin._lastActivityTime = Date.now();
+                if (targetWin._watchdogInterval) {{
+                    targetWin.clearInterval(targetWin._watchdogInterval);
+                    targetWin._watchdogInterval = null;
+                }}
+                return;
+            }}
+
+            // 管理者用から生徒用・教員用に切り替わった場合はタイマーをリセットして監視再開
+            if (targetWin._adminExempt) {{
+                targetWin._adminExempt = false;
+                targetWin._lastActivityTime = Date.now();
+            }}
+
+            if (!targetWin._watchdogInterval) {{
+                targetWin._watchdogInterval = targetWin.setInterval(checkIdleExpired, 3000);
+            }}
+        }})();
+        </script>
+        """,
+        height=0,
+    )
 
 # ---------------------------------------------------------
 # カスタムCSS
@@ -1225,6 +1261,11 @@ if "manual_entry_mode" not in st.session_state: st.session_state.manual_entry_mo
 
 mode = st.sidebar.radio("モード選択", ["生徒用", "教員用", "管理者用"])
 
+# 管理者用モードかつ認証済みのときだけ5分無操作の強制切断を除外する（生徒用・教員用は5分無操作で強制切断）
+is_admin_exempt = (mode == "管理者用") and st.session_state.get("is_authenticated", False)
+enforce_server_idle_timeout(is_admin_exempt=is_admin_exempt)
+render_client_idle_watchdog(is_admin_exempt=is_admin_exempt)
+
 # 教員用・管理者用は共通のパスワードで認証
 if mode in ["教員用", "管理者用"]:
     if not st.session_state.is_authenticated:
@@ -1774,21 +1815,60 @@ if mode == "生徒用":
                 
                 st.markdown("---")
                 st.write("**【各問の正答率一覧】**")
+
+                stat_sort_opt = st.radio(
+                    "🔄 並べ替え順序を選択：",
+                    ["問題番号順（昇順）", "正答率の低い順", "正答率の高い順"],
+                    horizontal=True,
+                    key=f"stat_sort_{selected_stat_tid}"
+                )
                 
                 stat_table = []
                 for i in range(1, stat_max_q + 1):
                     q = f'Q{i}'
-                    correct_val = stat_answer_key.get(q, "-")
+                    correct_val = str(stat_answer_key.get(q, "-"))
                     
                     corr_col = f'{q}_正誤'
                     if corr_col in df_test.columns:
-                        acc = pd.to_numeric(df_test[corr_col], errors='coerce').mean() * 100
+                        acc_val = pd.to_numeric(df_test[corr_col], errors='coerce').mean() * 100
+                        acc = 0.0 if pd.isna(acc_val) else float(acc_val)
                     else:
                         acc = 0.0
 
-                    stat_table.append({'問題': q, '正解': correct_val, '全体正答率': f"{acc:.1f}%"})
+                    stat_table.append({
+                        '問題': q,
+                        '正解': correct_val,
+                        '全体正答率': f"{acc:.1f}%",
+                        '_q_num': i,
+                        '_acc_num': acc
+                    })
 
-                st.dataframe(pd.DataFrame(stat_table), height=400, hide_index=True)
+                if stat_sort_opt == "正答率の低い順":
+                    stat_table.sort(key=lambda x: (x['_acc_num'], x['_q_num']))
+                elif stat_sort_opt == "正答率の高い順":
+                    stat_table.sort(key=lambda x: (-x['_acc_num'], x['_q_num']))
+                else:
+                    stat_table.sort(key=lambda x: x['_q_num'])
+
+                df_stat_view = pd.DataFrame([
+                    {'問題': x['問題'], '正解': x['正解'], '全体正答率': x['全体正答率']}
+                    for x in stat_table
+                ])
+
+                # 横幅が間延びしないよう左側の狭いカラムに配置し、各列の幅もスリムに指定
+                col_stat_tbl, _ = st.columns([1.25, 2.75])
+                with col_stat_tbl:
+                    st.dataframe(
+                        df_stat_view,
+                        height=420,
+                        hide_index=True,
+                        use_container_width=True,
+                        column_config={
+                            "問題": st.column_config.TextColumn("問題", width="small"),
+                            "正解": st.column_config.TextColumn("正解", width="small"),
+                            "全体正答率": st.column_config.TextColumn("全体正答率", width="small"),
+                        }
+                    )
             else:
                 st.info("選択された TEST ID のデータはまだありません。")
         else:
