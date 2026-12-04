@@ -4,6 +4,7 @@ import pandas as pd
 import json
 import os
 import io
+import uuid
 import threading
 import time
 import cv2
@@ -63,7 +64,11 @@ except ImportError:
 DATA_DIR = "/app/data" if os.path.exists("/app/data") else "data"
 os.makedirs(DATA_DIR, exist_ok=True)
 
-DATA_FILE = os.path.join(DATA_DIR, "test_results.csv")
+# 同時アクセス時の上書き消失を防ぐため、生徒の採点結果は1人1ファイルで個別保存する
+RESULTS_DIR = os.path.join(DATA_DIR, "results")
+os.makedirs(RESULTS_DIR, exist_ok=True)
+
+DATA_FILE = os.path.join(DATA_DIR, "test_results.csv")  # 旧一括CSV（既存データ互換用）
 LOCK_FILE = "/tmp/test_results.csv.lock"
 ANSWER_KEY_FILE = os.path.join(DATA_DIR, "answer_keys.json")
 POINTS_KEY_FILE = os.path.join(DATA_DIR, "points_keys.json")
@@ -742,6 +747,211 @@ def import_test_settings_csv(uploaded_csv, target_test_id):
     except Exception as e:
         return False, f"CSV読み込みエラー: {e}"
 
+# --- 生徒成績データの読み書き・管理関数（1人1ファイル個別保存方式） ---
+def _read_single_csv_file(filepath):
+    try:
+        return pd.read_csv(filepath, encoding='utf-8-sig', dtype={'TEST ID': str, 'STUDENT ID': str})
+    except Exception:
+        try:
+            return pd.read_csv(filepath, encoding='utf-8-sig', on_bad_lines='skip', dtype={'TEST ID': str, 'STUDENT ID': str})
+        except Exception:
+            return pd.DataFrame()
+
+def _write_individual_result_file(row_dict):
+    """1人分の採点結果を個別CSVファイルにアトミック書き込みする"""
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    t_norm = str(row_dict.get('TEST ID', '00')).strip().replace('.0', '').zfill(2)
+    s_norm = str(row_dict.get('STUDENT ID', '0000')).strip().replace('.0', '').zfill(4)
+    ts_part = get_jst_now_str('%Y%m%d%H%M%S')
+    uid_part = uuid.uuid4().hex[:8]
+    final_name = f"res_{t_norm}_{s_norm}_{ts_part}_{uid_part}.csv"
+    final_path = os.path.join(RESULTS_DIR, final_name)
+    tmp_path = os.path.join(RESULTS_DIR, f".tmp_{uid_part}.csv")
+
+    clean_row = {k: v for k, v in row_dict.items() if not str(k).startswith('_')}
+    df_one = pd.DataFrame([clean_row])
+    df_one.to_csv(tmp_path, index=False, encoding='utf-8-sig')
+    os.replace(tmp_path, final_path)
+    return final_name
+
+def _remove_matching_student_records(t_norm, s_norm):
+    """上書き保存時に、既存の同一 TEST ID・STUDENT ID の個別ファイルおよび旧CSV内レコードを削除する"""
+    if os.path.exists(RESULTS_DIR):
+        for fname in os.listdir(RESULTS_DIR):
+            if not fname.endswith(".csv") or fname.startswith("."):
+                continue
+            fpath = os.path.join(RESULTS_DIR, fname)
+            # ファイル名プレフィックスで高速判定（res_{t_norm}_{s_norm}_...）
+            if fname.startswith(f"res_{t_norm}_{s_norm}_"):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+            else:
+                df_f = _read_single_csv_file(fpath)
+                if not df_f.empty and 'TEST ID' in df_f.columns and 'STUDENT ID' in df_f.columns:
+                    ft = df_f['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
+                    fs = df_f['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
+                    if ((ft == t_norm) & (fs == s_norm)).any():
+                        try:
+                            os.remove(fpath)
+                        except OSError:
+                            pass
+
+    # 旧一括CSV (test_results.csv) に該当生徒のデータがあれば削除
+    if os.path.exists(DATA_FILE):
+        lock = FileLock(LOCK_FILE, timeout=10)
+        with lock:
+            if os.path.exists(DATA_FILE):
+                df_leg = _read_single_csv_file(DATA_FILE)
+                if not df_leg.empty and 'TEST ID' in df_leg.columns and 'STUDENT ID' in df_leg.columns:
+                    lt = df_leg['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
+                    ls = df_leg['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
+                    mask = (lt == t_norm) & (ls == s_norm)
+                    if mask.any():
+                        df_rem = df_leg[~mask].reset_index(drop=True)
+                        if df_rem.empty:
+                            os.remove(DATA_FILE)
+                        else:
+                            df_rem.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
+
+def safe_read_csv(filepath):
+    """個別保存された全生徒ファイルと既存の test_results.csv を統合して読み込む"""
+    if filepath != DATA_FILE:
+        return _read_single_csv_file(filepath)
+
+    dfs = []
+    # 1. 旧一括CSV (test_results.csv) があれば読み込む
+    if os.path.exists(DATA_FILE):
+        df_leg = _read_single_csv_file(DATA_FILE)
+        if not df_leg.empty:
+            df_leg = df_leg.copy()
+            df_leg['_record_uid'] = [f"legacy:{idx}" for idx in df_leg.index]
+            dfs.append(df_leg)
+
+    # 2. 個別保存フォルダ (data/results/*.csv) の全ファイルを読み込む
+    if os.path.exists(RESULTS_DIR):
+        for fname in sorted(os.listdir(RESULTS_DIR)):
+            if not fname.endswith(".csv") or fname.startswith("."):
+                continue
+            fpath = os.path.join(RESULTS_DIR, fname)
+            df_item = _read_single_csv_file(fpath)
+            if not df_item.empty:
+                df_item = df_item.copy()
+                df_item['_record_uid'] = [f"file:{fname}:{idx}" for idx in df_item.index]
+                dfs.append(df_item)
+
+    if not dfs:
+        return pd.DataFrame()
+    return pd.concat(dfs, ignore_index=True)
+
+def get_clean_unique_test_ids(df):
+    if df.empty or 'TEST ID' not in df.columns:
+        return []
+    clean_series = df['TEST ID'].dropna().astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
+    clean_series = clean_series[clean_series != 'NAN']
+    return sorted(list(clean_series.unique()))
+
+def save_test_result_to_csv(row_data, overwrite=False):
+    """採点結果を1人1ファイルとして保存する（同時アクセスでも上書き消失しない）"""
+    if overwrite:
+        t_norm = str(row_data.get('TEST ID', '')).strip().replace('.0', '').zfill(2)
+        s_norm = str(row_data.get('STUDENT ID', '')).strip().replace('.0', '').zfill(4)
+        _remove_matching_student_records(t_norm, s_norm)
+    _write_individual_result_file(row_data)
+
+def delete_rows_from_csv(record_uids_to_delete):
+    """教員用画面で選択された行（個別ファイルまたは旧CSV行）を削除する"""
+    legacy_indices = []
+    for uid in record_uids_to_delete:
+        uid_str = str(uid)
+        if uid_str.startswith("file:"):
+            parts = uid_str.split(":")
+            if len(parts) >= 2:
+                fname = parts[1]
+                fpath = os.path.join(RESULTS_DIR, fname)
+                if os.path.exists(fpath):
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+        elif uid_str.startswith("legacy:"):
+            parts = uid_str.split(":")
+            if len(parts) >= 2 and parts[1].isdigit():
+                legacy_indices.append(int(parts[1]))
+
+    if legacy_indices and os.path.exists(DATA_FILE):
+        lock = FileLock(LOCK_FILE, timeout=10)
+        with lock:
+            if os.path.exists(DATA_FILE):
+                df_existing = _read_single_csv_file(DATA_FILE)
+                if not df_existing.empty:
+                    df_remaining = df_existing.drop(index=legacy_indices, errors='ignore').reset_index(drop=True)
+                    if df_remaining.empty:
+                        os.remove(DATA_FILE)
+                    else:
+                        df_remaining.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
+
+def delete_all_results_by_test_id(target_test_id):
+    """指定されたTEST IDの生徒採点結果をすべて削除し、削除件数を返す"""
+    t_norm = str(target_test_id).strip().zfill(2)
+    deleted_count = 0
+
+    # 1. 個別保存フォルダ内の該当 TEST ID ファイルを削除
+    if os.path.exists(RESULTS_DIR):
+        for fname in os.listdir(RESULTS_DIR):
+            if not fname.endswith(".csv") or fname.startswith("."):
+                continue
+            fpath = os.path.join(RESULTS_DIR, fname)
+            df_f = _read_single_csv_file(fpath)
+            if not df_f.empty and 'TEST ID' in df_f.columns:
+                ft = df_f['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
+                match_cnt = int((ft == t_norm).sum())
+                if match_cnt > 0:
+                    deleted_count += match_cnt
+                    try:
+                        os.remove(fpath)
+                    except OSError:
+                        pass
+
+    # 2. 旧一括CSV内の該当 TEST ID 行を削除
+    lock = FileLock(LOCK_FILE, timeout=10)
+    with lock:
+        if os.path.exists(DATA_FILE):
+            df_existing = _read_single_csv_file(DATA_FILE)
+            if not df_existing.empty and 'TEST ID' in df_existing.columns:
+                t_col = df_existing['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
+                mask = (t_col == t_norm)
+                deleted_count += int(mask.sum())
+                df_remaining = df_existing[~mask].reset_index(drop=True)
+                if df_remaining.empty:
+                    os.remove(DATA_FILE)
+                else:
+                    df_remaining.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
+    return deleted_count
+
+def reset_all_academic_year_data():
+    """新年度用：全テスト設定（正答・配点・大問・完答ルール・基本設定）と全生徒採点結果を一括削除する"""
+    if os.path.exists(RESULTS_DIR):
+        for fname in os.listdir(RESULTS_DIR):
+            fpath = os.path.join(RESULTS_DIR, fname)
+            if os.path.isfile(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+
+    lock = FileLock(LOCK_FILE, timeout=10)
+    with lock:
+        if os.path.exists(DATA_FILE):
+            os.remove(DATA_FILE)
+    for filepath in [ANSWER_KEY_FILE, POINTS_KEY_FILE, TEST_CONFIG_FILE, RULES_KEY_FILE, SECTIONS_KEY_FILE]:
+        if os.path.exists(filepath):
+            os.remove(filepath)
+    keys_to_clear = [k for k in st.session_state.keys() if k.startswith(("ans_", "pts_", "sec_", "num_sec_", "cfg_", "prev_target_test_id", "force_reload_"))]
+    for k in keys_to_clear:
+        del st.session_state[k]
+
 # --- 生徒成績データのインポート用関数 ---
 def import_student_results_file(uploaded_file, replace_existing=False):
     try:
@@ -760,7 +970,7 @@ def import_student_results_file(uploaded_file, replace_existing=False):
         if df_in.empty:
             return False, "アップロードされたファイルにデータが含まれていません。"
 
-        drop_cols = [c for c in ['削除選択', '_orig_idx'] if c in df_in.columns]
+        drop_cols = [c for c in ['削除選択', '_orig_idx', '_record_uid'] if c in df_in.columns]
         if drop_cols:
             df_in = df_in.drop(columns=drop_cols)
 
@@ -778,46 +988,34 @@ def import_student_results_file(uploaded_file, replace_existing=False):
 
         target_tids = df_in['TEST ID'].unique().tolist()
 
-        lock = FileLock(LOCK_FILE, timeout=10)
-        with lock:
-            df_existing = safe_read_csv(DATA_FILE)
-            if not df_existing.empty:
-                df_existing['TEST ID'] = df_existing['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
-                df_existing['STUDENT ID'] = df_existing['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
-
-                if replace_existing:
-                    df_base = df_existing[~df_existing['TEST ID'].isin(target_tids)].copy()
-                    df_combined = pd.concat([df_base, df_in], ignore_index=True)
-                    added_count = len(df_in)
-                    skipped_count = 0
-                else:
-                    existing_keys = set(
-                        zip(df_existing['TEST ID'], df_existing['STUDENT ID'], df_existing.get('日時', '').astype(str))
-                    )
-                    new_rows = []
-                    skipped_count = 0
-                    for _, r in df_in.iterrows():
-                        key = (r['TEST ID'], r['STUDENT ID'], str(r['日時']))
-                        if key in existing_keys:
-                            skipped_count += 1
-                        else:
-                            new_rows.append(r)
-                    if new_rows:
-                        df_new_part = pd.DataFrame(new_rows)
-                        df_combined = pd.concat([df_existing, df_new_part], ignore_index=True)
-                    else:
-                        df_combined = df_existing
-                    added_count = len(new_rows)
-            else:
-                df_combined = df_in
-                added_count = len(df_in)
-                skipped_count = 0
-
-            df_combined.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
-
         if replace_existing:
+            for tid in target_tids:
+                delete_all_results_by_test_id(tid)
+            added_count = 0
+            for _, r in df_in.iterrows():
+                _write_individual_result_file(r.to_dict())
+                added_count += 1
             return True, f"✅ TEST ID [{', '.join(target_tids)}] の成績データを {added_count} 件で入れ替え（復元）しました！"
         else:
+            df_existing = safe_read_csv(DATA_FILE)
+            existing_keys = set()
+            if not df_existing.empty:
+                et = df_existing['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
+                es = df_existing['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
+                ed = df_existing.get('日時', '').astype(str)
+                existing_keys = set(zip(et, es, ed))
+
+            added_count = 0
+            skipped_count = 0
+            for _, r in df_in.iterrows():
+                key = (r['TEST ID'], r['STUDENT ID'], str(r['日時']))
+                if key in existing_keys:
+                    skipped_count += 1
+                else:
+                    _write_individual_result_file(r.to_dict())
+                    existing_keys.add(key)
+                    added_count += 1
+
             msg = f"✅ {added_count} 件の生徒成績データを読み込みました！"
             if skipped_count > 0:
                 msg += f"（重複していた {skipped_count} 件はスキップしました）"
@@ -825,86 +1023,6 @@ def import_student_results_file(uploaded_file, replace_existing=False):
 
     except Exception as e:
         return False, f"成績データの読み込みエラー: {e}"
-
-def safe_read_csv(filepath):
-    if not os.path.exists(filepath):
-        return pd.DataFrame()
-    try:
-        return pd.read_csv(filepath, encoding='utf-8-sig', dtype={'TEST ID': str, 'STUDENT ID': str})
-    except Exception:
-        try:
-            return pd.read_csv(filepath, encoding='utf-8-sig', on_bad_lines='skip', dtype={'TEST ID': str, 'STUDENT ID': str})
-        except Exception:
-            return pd.DataFrame()
-
-def get_clean_unique_test_ids(df):
-    if df.empty or 'TEST ID' not in df.columns:
-        return []
-    clean_series = df['TEST ID'].dropna().astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
-    clean_series = clean_series[clean_series != 'NAN']
-    return sorted(list(clean_series.unique()))
-
-def save_test_result_to_csv(row_data, overwrite=False):
-    df_new = pd.DataFrame([row_data])
-    lock = FileLock(LOCK_FILE, timeout=10)
-    
-    with lock:
-        if os.path.exists(DATA_FILE):
-            df_existing = safe_read_csv(DATA_FILE)
-            if not df_existing.empty:
-                if overwrite and 'TEST ID' in df_existing.columns and 'STUDENT ID' in df_existing.columns:
-                    t_norm = str(row_data.get('TEST ID', '')).strip().zfill(2)
-                    s_norm = str(row_data.get('STUDENT ID', '')).strip().zfill(4)
-                    t_col = df_existing['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
-                    s_col = df_existing['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
-                    df_existing = df_existing[~((t_col == t_norm) & (s_col == s_norm))].copy()
-                df_all = pd.concat([df_existing, df_new], ignore_index=True)
-            else:
-                df_all = df_new
-        else:
-            df_all = df_new
-        df_all.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
-
-def delete_rows_from_csv(orig_indices_to_delete):
-    lock = FileLock(LOCK_FILE, timeout=10)
-    with lock:
-        if os.path.exists(DATA_FILE):
-            df_existing = safe_read_csv(DATA_FILE)
-            if not df_existing.empty:
-                df_remaining = df_existing.drop(index=orig_indices_to_delete, errors='ignore').reset_index(drop=True)
-                df_remaining.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
-
-def delete_all_results_by_test_id(target_test_id):
-    """指定されたTEST IDの生徒採点結果をすべて削除し、削除件数を返す"""
-    t_norm = str(target_test_id).strip().zfill(2)
-    deleted_count = 0
-    lock = FileLock(LOCK_FILE, timeout=10)
-    with lock:
-        if os.path.exists(DATA_FILE):
-            df_existing = safe_read_csv(DATA_FILE)
-            if not df_existing.empty and 'TEST ID' in df_existing.columns:
-                t_col = df_existing['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
-                mask = (t_col == t_norm)
-                deleted_count = int(mask.sum())
-                df_remaining = df_existing[~mask].reset_index(drop=True)
-                if df_remaining.empty:
-                    os.remove(DATA_FILE)
-                else:
-                    df_remaining.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
-    return deleted_count
-
-def reset_all_academic_year_data():
-    """新年度用：全テスト設定（正答・配点・大問・完答ルール・基本設定）と全生徒採点結果を一括削除する"""
-    lock = FileLock(LOCK_FILE, timeout=10)
-    with lock:
-        if os.path.exists(DATA_FILE):
-            os.remove(DATA_FILE)
-    for filepath in [ANSWER_KEY_FILE, POINTS_KEY_FILE, TEST_CONFIG_FILE, RULES_KEY_FILE, SECTIONS_KEY_FILE]:
-        if os.path.exists(filepath):
-            os.remove(filepath)
-    keys_to_clear = [k for k in st.session_state.keys() if k.startswith(("ans_", "pts_", "sec_", "num_sec_", "cfg_", "prev_target_test_id", "force_reload_"))]
-    for k in keys_to_clear:
-        del st.session_state[k]
 
 # ---------------------------------------------------------
 # 4頂点の自動正規化ソート（元の安定ロジック）
@@ -1909,7 +2027,6 @@ elif mode == "教員用":
     unique_test_ids = get_clean_unique_test_ids(df)
     
     if unique_test_ids:
-        df['_orig_idx'] = df.index
         df['TEST ID'] = df['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
         if 'STUDENT ID' in df.columns:
             df['STUDENT ID'] = df['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
@@ -1993,7 +2110,8 @@ elif mode == "教員用":
         elif sort_option == "低得点順（昇順）":
             df_display = df_display.sort_values(by=['合計点', 'STUDENT ID'], ascending=[True, True]).reset_index(drop=True)
 
-        df_export = df_display.drop(columns=['_orig_idx']).copy()
+        internal_cols = [c for c in df_display.columns if str(c).startswith('_')]
+        df_export = df_display.drop(columns=internal_cols).copy()
         front_cols = [c for c in ['日時', 'TEST ID', 'STUDENT ID', '合計点'] if c in df_export.columns]
         other_cols = [c for c in df_export.columns if c not in front_cols]
         df_export = df_export[front_cols + other_cols]
@@ -2050,8 +2168,8 @@ elif mode == "教員用":
         if selected_rows_mask.any():
             num_selected = int(selected_rows_mask.sum())
             if st.button(f"🗑️ チェックした {num_selected} 件のデータを削除する", type="primary"):
-                orig_indices_to_remove = df_display.loc[selected_rows_mask, '_orig_idx'].tolist()
-                delete_rows_from_csv(orig_indices_to_remove)
+                uids_to_remove = df_display.loc[selected_rows_mask, '_record_uid'].tolist()
+                delete_rows_from_csv(uids_to_remove)
                 st.success(f"{num_selected} 件のデータを削除しました。")
                 st.rerun()
     else:
@@ -2137,7 +2255,7 @@ elif mode == "管理者用":
             st.error(
                 "**【警告】この操作を実行すると、以下のデータがすべて完全に削除され、元に戻せません：**\n"
                 "- すべての TEST ID の正答・配点・大問区切り・完答ルール・テスト基本設定\n"
-                "- すべての生徒の採点結果（`test_results.csv`）\n\n"
+                "- すべての生徒の採点結果（`test_results.csv` および個別採点データ）\n\n"
                 "※ パスワード・グローバル上限設定・Gemini APIキーは保持されます。"
             )
             st.info("💡 必要な場合は、実行前に「📝 TEST ID別 正答・配点・大問管理」および「教員用」画面からCSV/Excelファイルをダウンロードしてバックアップを保存してください。")
