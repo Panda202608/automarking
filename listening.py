@@ -102,7 +102,29 @@ _server_state = start_server_idle_watchdog()
 _server_state["last_active"] = time.time()
 
 # ---------------------------------------------------------
-# クライアント側：無操作・タブ放置時にページを完全アンロードしてWebSocketを閉じる
+# サーバー側：個別セッションの5分間無操作チェック（操作があれば自動延長）
+# ---------------------------------------------------------
+IDLE_TIMEOUT_SEC = 5 * 60  # 5分（300秒）
+
+if st.session_state.get("idle_timed_out", False):
+    st.warning("⏱️ 5分間操作がなかったため、自動切断しました。")
+    st.info("再度利用する場合は、ブラウザの更新（再読み込み）ボタンを押してください。")
+    st.stop()
+
+_now_ts = time.time()
+if "last_user_action_ts" not in st.session_state:
+    st.session_state["last_user_action_ts"] = _now_ts
+else:
+    if _now_ts - st.session_state["last_user_action_ts"] >= IDLE_TIMEOUT_SEC:
+        st.session_state.clear()
+        st.session_state["idle_timed_out"] = True
+        st.rerun()
+    # 5分以内の操作であれば時刻を更新（セッション延長）
+    st.session_state["last_user_action_ts"] = _now_ts
+
+# ---------------------------------------------------------
+# クライアント側：5分間無操作時にWebSocketを閉じて確実に切断画面へ切り替える
+# （操作があればタイマー延長、スリープ・別タブ放置後も5分経過で即切断）
 # ---------------------------------------------------------
 components.html(
     """
@@ -118,13 +140,12 @@ components.html(
         }
         const targetDoc = targetWin.document;
 
-        const ACTIVE_TIMEOUT_MS = 4 * 60 * 1000;   // 表示中の無操作タイムアウト: 4分
-        const HIDDEN_TIMEOUT_MS = 90 * 1000;       // 別タブ・画面ロック時のタイムアウト: 90秒
+        const IDLE_TIMEOUT_MS = 5 * 60 * 1000; // 無操作タイムアウト: 5分（操作があれば延長）
 
-        if (targetWin._strictUnloadInitialized) {
+        if (targetWin._strictIdleUnloadInitialized) {
             return;
         }
-        targetWin._strictUnloadInitialized = true;
+        targetWin._strictIdleUnloadInitialized = true;
         targetWin._isTimedOut = false;
         targetWin._lastActivityTime = Date.now();
 
@@ -137,10 +158,13 @@ components.html(
             }
 
             // 1. Streamlit内部の再接続タイマーを含め、全タイマーを停止
-            for (let i = 1; i < 20000; i++) {
+            for (let i = 1; i < 30000; i++) {
                 try { targetWin.clearTimeout(i); } catch (e) {}
                 try { targetWin.clearInterval(i); } catch (e) {}
             }
+
+            // 2. 進行中の通信・WebSocket再接続を停止
+            try { targetWin.stop(); } catch (e) {}
 
             const baseUrl = (targetWin.location.origin && targetWin.location.origin !== "null")
                 ? (targetWin.location.origin + targetWin.location.pathname)
@@ -152,66 +176,53 @@ components.html(
                 .replace(/</g, "&lt;")
                 .replace(/>/g, "&gt;");
 
-            const offlineHtml = `<!DOCTYPE html>
-<html lang="ja">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>自動切断しました</title>
-</head>
-<body style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
-  <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
-    <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
-    <p style="color: #475569; line-height: 1.6;">一定時間操作がなかったため、サーバーとの通信を完全に終了しました。</p>
-    <a href="${safeReconnectUrl}" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem;">
-      再接続する
-    </a>
-  </div>
-</body>
-</html>`;
-
-            // 2. ページ自体をローカルBlob画面へ遷移させ、ブラウザのWebSocketを完全に閉じる
-            try {
-                const blob = new targetWin.Blob([offlineHtml], { type: "text/html;charset=utf-8" });
-                const blobUrl = targetWin.URL.createObjectURL(blob);
-                targetWin.location.replace(blobUrl);
-                return;
-            } catch (e) {}
-
-            // フォールバック
-            try { targetWin.stop(); } catch (e) {}
+            // 3. Streamlitの画面要素を削除し、スマホでも確実に表示される切断画面に置き換える
             const rootEl = targetDoc.getElementById("root");
             if (rootEl) {
                 try { rootEl.remove(); } catch (e) {}
             }
-            targetDoc.body.innerHTML = offlineHtml;
+
+            targetDoc.body.style.margin = "0";
+            targetDoc.body.style.background = "#f8fafc";
+            targetDoc.body.innerHTML = `
+            <div style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
+              <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
+                <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
+                <p style="color: #475569; line-height: 1.6;">5分間操作がなかったため、サーバーとの通信を終了しました。</p>
+                <a href="${safeReconnectUrl}" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem;">
+                  再接続する
+                </a>
+              </div>
+            </div>`;
+        }
+
+        function checkIdleExpired() {
+            if (targetWin._isTimedOut) return true;
+            if (Date.now() - targetWin._lastActivityTime >= IDLE_TIMEOUT_MS) {
+                disconnectSession();
+                return true;
+            }
+            return false;
         }
 
         function recordActivity() {
-            if (targetWin._isTimedOut) return;
+            // 操作検知時、先に5分経過していないか確認（スリープ復帰直後のタップで延長されるのを防止）
+            if (checkIdleExpired()) return;
             targetWin._lastActivityTime = Date.now();
         }
 
-        ['mousedown', 'touchstart', 'keydown', 'scroll', 'click'].forEach(evt => {
-            targetDoc.addEventListener(evt, recordActivity, { passive: true });
+        // 操作があればタイマーを延長
+        ['mousedown', 'touchstart', 'keydown', 'scroll', 'click', 'input', 'change'].forEach(evt => {
+            targetDoc.addEventListener(evt, recordActivity, { passive: true, capture: true });
         });
 
-        targetDoc.addEventListener('visibilitychange', function() {
-            if (targetWin._isTimedOut) return;
-            const elapsed = Date.now() - targetWin._lastActivityTime;
-            if (targetDoc.visibilityState === 'visible' && elapsed >= ACTIVE_TIMEOUT_MS) {
-                disconnectSession();
-            }
-        });
+        // スリープ解除・タブ復帰時に即座に5分経過をチェック
+        targetDoc.addEventListener('visibilitychange', checkIdleExpired);
+        targetWin.addEventListener('focus', checkIdleExpired);
+        targetWin.addEventListener('pageshow', checkIdleExpired);
 
-        targetWin._watchdogInterval = targetWin.setInterval(function() {
-            if (targetWin._isTimedOut) return;
-            const elapsed = Date.now() - targetWin._lastActivityTime;
-            const limit = (targetDoc.visibilityState === 'hidden') ? HIDDEN_TIMEOUT_MS : ACTIVE_TIMEOUT_MS;
-            if (elapsed >= limit) {
-                disconnectSession();
-            }
-        }, 5000);
+        // 3秒ごとに無操作時間を監視
+        targetWin._watchdogInterval = targetWin.setInterval(checkIdleExpired, 3000);
     })();
     </script>
     """,
