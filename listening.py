@@ -4,9 +4,11 @@ import pandas as pd
 import json
 import os
 import io
+import gc
 import uuid
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
@@ -14,6 +16,9 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 import plotly.graph_objects as go
 from filelock import FileLock
+
+# 2 vCPU環境で複数リクエストが同時にOpenCVを呼んだ際のスレッド競合・CPU渋滞を防ぐ
+cv2.setNumThreads(1)
 
 JST = ZoneInfo("Asia/Tokyo")
 
@@ -60,7 +65,6 @@ except ImportError:
     HAS_OPENPYXL = False
 
 # --- データ保存用ファイルパス ---
-# Cloud Runでマウントした /app/data が存在すればそこを使い、ローカル実行時は ./data を使う
 DATA_DIR = "/app/data" if os.path.exists("/app/data") else "data"
 os.makedirs(DATA_DIR, exist_ok=True)
 
@@ -82,12 +86,19 @@ GEMINI_KEY_FILE = os.path.join(DATA_DIR, "gemini_key.json")
 st.set_page_config(page_title="共通テスト採点・集計システム", layout="wide")
 
 # ---------------------------------------------------------
+# 画像解析用バックグラウンドスレッドプール（通信スレッドのブロック防止）
+# ---------------------------------------------------------
+@st.cache_resource
+def get_analysis_executor():
+    return ThreadPoolExecutor(max_workers=4)
+
+# ---------------------------------------------------------
 # サーバー側：5分間まったく操作がなければプロセスを終了して課金を止める
 # ---------------------------------------------------------
 @st.cache_resource
 def start_server_idle_watchdog():
     state = {"last_active": time.time()}
-    IDLE_LIMIT_SEC = 5 * 60  # 5分間無操作でサーバープロセスを終了
+    IDLE_LIMIT_SEC = 5 * 60
 
     def watchdog_loop():
         while True:
@@ -109,10 +120,9 @@ _server_state["last_active"] = time.time()
 # ---------------------------------------------------------
 # 5分間無操作時の自動切断処理（生徒用・教員用は有効／管理者用は除外）
 # ---------------------------------------------------------
-IDLE_TIMEOUT_SEC = 5 * 60  # 5分（300秒）
+IDLE_TIMEOUT_SEC = 5 * 60
 
 def enforce_server_idle_timeout(is_admin_exempt: bool = False):
-    """サーバー側：個別セッションの5分間無操作チェック（管理者用は除外、操作があれば自動延長）"""
     prev_exempt = st.session_state.get("prev_is_admin_exempt", False)
     st.session_state["prev_is_admin_exempt"] = is_admin_exempt
 
@@ -121,7 +131,6 @@ def enforce_server_idle_timeout(is_admin_exempt: bool = False):
         st.session_state["last_user_action_ts"] = time.time()
         return
 
-    # 管理者用から生徒用・教員用に切り替えた直後はタイマーをリセット
     if prev_exempt and not is_admin_exempt:
         st.session_state.pop("idle_timed_out", None)
         st.session_state["last_user_action_ts"] = time.time()
@@ -140,11 +149,9 @@ def enforce_server_idle_timeout(is_admin_exempt: bool = False):
             st.session_state.clear()
             st.session_state["idle_timed_out"] = True
             st.rerun()
-        # 5分以内の操作であれば時刻を更新（セッション延長）
         st.session_state["last_user_action_ts"] = now_ts
 
 def render_client_idle_watchdog(is_admin_exempt: bool = False):
-    """クライアント側：5分間無操作時にWebSocketを閉じて確実に切断画面へ切り替える（管理者用は除外）"""
     exempt_js = "true" if is_admin_exempt else "false"
     components.html(
         f"""
@@ -160,7 +167,7 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
             }}
             const targetDoc = targetWin.document;
             const isAdminExempt = {exempt_js};
-            const IDLE_TIMEOUT_MS = {IDLE_TIMEOUT_SEC} * 1000; // 無操作タイムアウト: 5分（操作があれば延長）
+            const IDLE_TIMEOUT_MS = {IDLE_TIMEOUT_SEC} * 1000;
 
             function disconnectSession() {{
                 if (targetWin._isTimedOut || targetWin._adminExempt) return;
@@ -171,13 +178,11 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     targetWin._watchdogInterval = null;
                 }}
 
-                // 1. Streamlit内部の再接続タイマーを含め、全タイマーを停止
                 for (let i = 1; i < 30000; i++) {{
                     try {{ targetWin.clearTimeout(i); }} catch (e) {{}}
                     try {{ targetWin.clearInterval(i); }} catch (e) {{}}
                 }}
 
-                // 2. 進行中の通信・WebSocket再接続を停止
                 try {{ targetWin.stop(); }} catch (e) {{}}
 
                 const baseUrl = (targetWin.location.origin && targetWin.location.origin !== "null")
@@ -190,7 +195,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     .replace(/</g, "&lt;")
                     .replace(/>/g, "&gt;");
 
-                // 3. Streamlitの画面要素を削除し、スマホでも確実に表示される切断画面に置き換える
                 const rootEl = targetDoc.getElementById("root");
                 if (rootEl) {{
                     try {{ rootEl.remove(); }} catch (e) {{}}
@@ -224,12 +228,10 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     targetWin._lastActivityTime = Date.now();
                     return;
                 }}
-                // 操作検知時、先に5分経過していないか確認（スリープ復帰直後のタップで延長されるのを防止）
                 if (checkIdleExpired()) return;
                 targetWin._lastActivityTime = Date.now();
             }}
 
-            // リスナーは初回のみ登録
             if (!targetWin._strictIdleListenersBound) {{
                 targetWin._strictIdleListenersBound = true;
                 targetWin._isTimedOut = false;
@@ -244,7 +246,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 targetWin.addEventListener('pageshow', checkIdleExpired);
             }}
 
-            // 管理者用モード（認証済み）は自動切断を無効化
             if (isAdminExempt) {{
                 targetWin._adminExempt = true;
                 targetWin._lastActivityTime = Date.now();
@@ -255,7 +256,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 return;
             }}
 
-            // 管理者用から生徒用・教員用に切り替わった場合はタイマーをリセットして監視再開
             if (targetWin._adminExempt) {{
                 targetWin._adminExempt = false;
                 targetWin._lastActivityTime = Date.now();
@@ -315,7 +315,6 @@ st.markdown("""
         font-weight: 700;
         color: #0c4a6e;
     }
-    /* 手動入力欄の「問1」とラジオボタンを近づける調整 */
     div[data-testid="stHorizontalBlock"] {
         gap: 0.25rem !important;
         align-items: center;
@@ -392,7 +391,6 @@ def save_sections_config(test_id, sections_list):
     save_json_file(SECTIONS_KEY_FILE, data)
 
 def clamp_session_int(key, min_val, max_val, default_val):
-    """session_state内の数値入力値がmax_valを超えてStreamlitエラーになるのを防ぐ"""
     safe_default = max(min_val, min(int(default_val), max_val))
     if key in st.session_state:
         try:
@@ -404,14 +402,12 @@ def clamp_session_int(key, min_val, max_val, default_val):
     return safe_default
 
 def set_admin_answer_state(tid, q_k, val):
-    """管理者画面の正答ステート（マスター値・ラジオボタン・テキスト入力）を一括同期する"""
     int_val = int(val)
     st.session_state[f"ans_{tid}_{q_k}"] = int_val
     st.session_state[f"ans_radio_{tid}_{q_k}"] = int_val
     st.session_state[f"ans_text_{tid}_{q_k}"] = str(int_val)
 
 def sync_sections_to_session(test_id, sections_list, max_q):
-    """大問区切りの設定値をセッションステートに同期する（※必ずウィジェット描画前にのみ呼ぶ）"""
     t_key = str(test_id).zfill(2)
     sec_count = max(1, min(len(sections_list), 10))
     st.session_state[f"num_sec_{t_key}"] = sec_count
@@ -469,7 +465,6 @@ def save_special_rules(test_id, rules_list):
     save_json_file(RULES_KEY_FILE, data)
 
 def get_rule_question_numbers(r):
-    """特殊ルールが対象とする設問番号のリストを返す"""
     r_type = r.get("type", "range")
     if r_type in ("range", "unordered_only"):
         return list(range(int(r.get("start", 1)), int(r.get("end", 1)) + 1))
@@ -481,7 +476,6 @@ def get_rule_question_numbers(r):
     return []
 
 def get_rule_max_points(r):
-    """特殊ルール単体の最大獲得点数を返す"""
     r_type = r.get("type", "range")
     if r_type == "unordered_only" and r.get("partial", False):
         q_cnt = max(0, int(r.get("end", 1)) - int(r.get("start", 1)) + 1)
@@ -489,7 +483,6 @@ def get_rule_max_points(r):
     return int(r.get("points", 0))
 
 def evaluate_special_rule(r, user_answers, ans_key):
-    """特殊ルールを採点し、(獲得点数, 全問達成フラグ, 問題別正誤辞書) を返す"""
     r_type = r.get("type", "range")
     q_correct_map = {}
 
@@ -563,7 +556,6 @@ def evaluate_special_rule(r, user_answers, ans_key):
     return 0, False, q_correct_map
 
 def format_special_rule_label(r):
-    """特殊ルール一覧表示用の文字列を生成する"""
     r_type = r.get("type", "range")
     if r_type == "range":
         return f"・ **【通常完答】問 {r['start']} 〜 問 {r['end']}** ： 全問正解で **{r['points']} 点**"
@@ -586,19 +578,16 @@ def format_special_rule_label(r):
     return str(r)
 
 def is_test_id_registered(test_id):
-    """正答データが1問以上登録されているTEST IDかどうかを判定する"""
     t_key = str(test_id).strip().zfill(2)
     ans_all = load_json_file(ANSWER_KEY_FILE, {})
     ans_entry = ans_all.get(t_key, {})
     return isinstance(ans_entry, dict) and len(ans_entry) > 0
 
 def get_registered_test_ids():
-    """正答が登録済みのTEST ID一覧を昇順で返す"""
     ans_all = load_json_file(ANSWER_KEY_FILE, {})
     return sorted([k for k, v in ans_all.items() if isinstance(v, dict) and len(v) > 0])
 
 def check_duplicate_submission(test_id, student_id):
-    """同じTEST IDかつ同じSTUDENT IDの結果が既に保存されているか確認する"""
     df_existing = safe_read_csv(DATA_FILE)
     if df_existing.empty or 'TEST ID' not in df_existing.columns or 'STUDENT ID' not in df_existing.columns:
         return False
@@ -609,9 +598,10 @@ def check_duplicate_submission(test_id, student_id):
     return bool(((t_col == t_norm) & (s_col == s_norm)).any())
 
 def clear_image_session_cache():
-    for k in ["uploaded_image", "debug_main", "img_exam", "img_q1", "img_q2"]:
+    for k in ["img_exam", "img_q1", "img_q2"]:
         if k in st.session_state:
             st.session_state[k] = None
+    st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
     for i in range(1, 51):
         for prefix in ("manual_ans_Q", "manual_radio_Q"):
             mk = f"{prefix}{i}"
@@ -629,48 +619,18 @@ def export_test_settings_csv(test_id):
     rules_list = load_special_rules(test_id)
 
     rows = []
-    rows.append({
-        "種別": "CONFIG",
-        "項目1": "基本設定",
-        "項目2": max_q,
-        "項目3": total_sc,
-        "項目4": ""
-    })
+    rows.append({"種別": "CONFIG", "項目1": "基本設定", "項目2": max_q, "項目3": total_sc, "項目4": ""})
     for sec in sections_list:
-        rows.append({
-            "種別": "SECTION",
-            "項目1": sec.get("name", ""),
-            "項目2": sec.get("start", 1),
-            "項目3": sec.get("end", 1),
-            "項目4": ""
-        })
+        rows.append({"種別": "SECTION", "項目1": sec.get("name", ""), "項目2": sec.get("start", 1), "項目3": sec.get("end", 1), "項目4": ""})
     for r in rules_list:
         r_type = r.get("type", "range")
         if r_type == "range":
-            rows.append({
-                "種別": "RULE",
-                "項目1": "range",
-                "項目2": r.get("start", 1),
-                "項目3": r.get("end", 1),
-                "項目4": r.get("points", 0)
-            })
+            rows.append({"種別": "RULE", "項目1": "range", "項目2": r.get("start", 1), "項目3": r.get("end", 1), "項目4": r.get("points", 0)})
         else:
-            rows.append({
-                "種別": "RULE_JSON",
-                "項目1": json.dumps(r, ensure_ascii=False),
-                "項目2": "",
-                "項目3": "",
-                "項目4": ""
-            })
+            rows.append({"種別": "RULE_JSON", "項目1": json.dumps(r, ensure_ascii=False), "項目2": "", "項目3": "", "項目4": ""})
     for i in range(1, max_q + 1):
         q_k = f"Q{i}"
-        rows.append({
-            "種別": "QUESTION",
-            "項目1": q_k,
-            "項目2": ans_dict.get(q_k, 1),
-            "項目3": pts_dict.get(q_k, 2),
-            "項目4": ""
-        })
+        rows.append({"種別": "QUESTION", "項目1": q_k, "項目2": ans_dict.get(q_k, 1), "項目3": pts_dict.get(q_k, 2), "項目4": ""})
 
     df_out = pd.DataFrame(rows)
     return df_out.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
@@ -706,19 +666,10 @@ def import_test_settings_csv(uploaded_csv, target_test_id):
                 if pd.notna(v3) and str(v3).strip() != "":
                     total_sc = int(float(v3))
             elif r_kind == "SECTION":
-                new_sections.append({
-                    "name": str(v1).strip(),
-                    "start": int(float(v2)),
-                    "end": int(float(v3))
-                })
+                new_sections.append({"name": str(v1).strip(), "start": int(float(v2)), "end": int(float(v3))})
             elif r_kind == "RULE":
                 if str(v1).strip() == "range":
-                    new_rules.append({
-                        "type": "range",
-                        "start": int(float(v2)),
-                        "end": int(float(v3)),
-                        "points": int(float(v4))
-                    })
+                    new_rules.append({"type": "range", "start": int(float(v2)), "end": int(float(v3)), "points": int(float(v4))})
             elif r_kind == "RULE_JSON":
                 new_rules.append(json.loads(str(v1)))
             elif r_kind == "QUESTION":
@@ -758,7 +709,6 @@ def _read_single_csv_file(filepath):
             return pd.DataFrame()
 
 def _write_individual_result_file(row_dict):
-    """1人分の採点結果を個別CSVファイルにアトミック書き込みする"""
     os.makedirs(RESULTS_DIR, exist_ok=True)
     t_norm = str(row_dict.get('TEST ID', '00')).strip().replace('.0', '').zfill(2)
     s_norm = str(row_dict.get('STUDENT ID', '0000')).strip().replace('.0', '').zfill(4)
@@ -775,13 +725,11 @@ def _write_individual_result_file(row_dict):
     return final_name
 
 def _remove_matching_student_records(t_norm, s_norm):
-    """上書き保存時に、既存の同一 TEST ID・STUDENT ID の個別ファイルおよび旧CSV内レコードを削除する"""
     if os.path.exists(RESULTS_DIR):
         for fname in os.listdir(RESULTS_DIR):
             if not fname.endswith(".csv") or fname.startswith("."):
                 continue
             fpath = os.path.join(RESULTS_DIR, fname)
-            # ファイル名プレフィックスで高速判定（res_{t_norm}_{s_norm}_...）
             if fname.startswith(f"res_{t_norm}_{s_norm}_"):
                 try:
                     os.remove(fpath)
@@ -798,7 +746,6 @@ def _remove_matching_student_records(t_norm, s_norm):
                         except OSError:
                             pass
 
-    # 旧一括CSV (test_results.csv) に該当生徒のデータがあれば削除
     if os.path.exists(DATA_FILE):
         lock = FileLock(LOCK_FILE, timeout=10)
         with lock:
@@ -816,12 +763,10 @@ def _remove_matching_student_records(t_norm, s_norm):
                             df_rem.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
 
 def safe_read_csv(filepath):
-    """個別保存された全生徒ファイルと既存の test_results.csv を統合して読み込む"""
     if filepath != DATA_FILE:
         return _read_single_csv_file(filepath)
 
     dfs = []
-    # 1. 旧一括CSV (test_results.csv) があれば読み込む
     if os.path.exists(DATA_FILE):
         df_leg = _read_single_csv_file(DATA_FILE)
         if not df_leg.empty:
@@ -829,7 +774,6 @@ def safe_read_csv(filepath):
             df_leg['_record_uid'] = [f"legacy:{idx}" for idx in df_leg.index]
             dfs.append(df_leg)
 
-    # 2. 個別保存フォルダ (data/results/*.csv) の全ファイルを読み込む
     if os.path.exists(RESULTS_DIR):
         for fname in sorted(os.listdir(RESULTS_DIR)):
             if not fname.endswith(".csv") or fname.startswith("."):
@@ -853,7 +797,6 @@ def get_clean_unique_test_ids(df):
     return sorted(list(clean_series.unique()))
 
 def save_test_result_to_csv(row_data, overwrite=False):
-    """採点結果を1人1ファイルとして保存する（同時アクセスでも上書き消失しない）"""
     if overwrite:
         t_norm = str(row_data.get('TEST ID', '')).strip().replace('.0', '').zfill(2)
         s_norm = str(row_data.get('STUDENT ID', '')).strip().replace('.0', '').zfill(4)
@@ -861,7 +804,6 @@ def save_test_result_to_csv(row_data, overwrite=False):
     _write_individual_result_file(row_data)
 
 def delete_rows_from_csv(record_uids_to_delete):
-    """教員用画面で選択された行（個別ファイルまたは旧CSV行）を削除する"""
     legacy_indices = []
     for uid in record_uids_to_delete:
         uid_str = str(uid)
@@ -893,11 +835,9 @@ def delete_rows_from_csv(record_uids_to_delete):
                         df_remaining.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
 
 def delete_all_results_by_test_id(target_test_id):
-    """指定されたTEST IDの生徒採点結果をすべて削除し、削除件数を返す"""
     t_norm = str(target_test_id).strip().zfill(2)
     deleted_count = 0
 
-    # 1. 個別保存フォルダ内の該当 TEST ID ファイルを削除
     if os.path.exists(RESULTS_DIR):
         for fname in os.listdir(RESULTS_DIR):
             if not fname.endswith(".csv") or fname.startswith("."):
@@ -914,7 +854,6 @@ def delete_all_results_by_test_id(target_test_id):
                     except OSError:
                         pass
 
-    # 2. 旧一括CSV内の該当 TEST ID 行を削除
     lock = FileLock(LOCK_FILE, timeout=10)
     with lock:
         if os.path.exists(DATA_FILE):
@@ -931,7 +870,6 @@ def delete_all_results_by_test_id(target_test_id):
     return deleted_count
 
 def reset_all_academic_year_data():
-    """新年度用：全テスト設定（正答・配点・大問・完答ルール・基本設定）と全生徒採点結果を一括削除する"""
     if os.path.exists(RESULTS_DIR):
         for fname in os.listdir(RESULTS_DIR):
             fpath = os.path.join(RESULTS_DIR, fname)
@@ -1025,19 +963,31 @@ def import_student_results_file(uploaded_file, replace_existing=False):
         return False, f"成績データの読み込みエラー: {e}"
 
 # ---------------------------------------------------------
-# 4頂点の自動正規化ソート（元の安定ロジック）
+# 4頂点の自動正規化ソート＆画像解析（省メモリ・高速化版）
 # ---------------------------------------------------------
+def encode_debug_jpeg(bgr_img, max_dim=850, quality=75):
+    if bgr_img is None:
+        return None
+    h, w = bgr_img.shape[:2]
+    scale = min(1.0, float(max_dim) / float(max(h, w)))
+    if scale < 1.0:
+        resized = cv2.resize(bgr_img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    else:
+        resized = bgr_img
+    ok, buf = cv2.imencode('.jpg', resized, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    return bytes(buf) if ok else None
+
 def order_points(pts):
     pts = np.array(pts, dtype="float32")
     rect = np.zeros((4, 2), dtype="float32")
 
     s = pts.sum(axis=1)
-    rect[0] = pts[np.argmin(s)]  # 左上
-    rect[3] = pts[np.argmax(s)]  # 右下
+    rect[0] = pts[np.argmin(s)]
+    rect[3] = pts[np.argmax(s)]
 
     diff = np.diff(pts, axis=1)
-    rect[1] = pts[np.argmin(diff)] # 右上
-    rect[2] = pts[np.argmax(diff)] # 左下
+    rect[1] = pts[np.argmin(diff)]
+    rect[2] = pts[np.argmax(diff)]
 
     return rect
 
@@ -1052,7 +1002,7 @@ def group_12_markers_robust(markers):
     
     return group_exam, group_q1, group_q2
 
-def detect_square_markers(gray_img):
+def detect_square_markers(gray_img, min_dist=12.5):
     norm_h, norm_w = gray_img.shape
     blurred = cv2.GaussianBlur(gray_img, (5, 5), 0)
     
@@ -1062,73 +1012,99 @@ def detect_square_markers(gray_img):
         cv2.threshold(blurred, 90, 255, cv2.THRESH_BINARY_INV)[1],
     ]
 
+    candidates = []
     for thresh in thresh_methods:
         contours, _ = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
         candidates = []
         for c in contours:
             x, y, bw, bh = cv2.boundingRect(c)
+            if bh == 0:
+                continue
             aspect = float(bw) / bh
             area = cv2.contourArea(c)
             solidity = area / float(bw * bh) if (bw * bh) > 0 else 0
 
             if 0.65 < aspect < 1.5 and (norm_w * 0.005) < bw < (norm_w * 0.05) and solidity > 0.65:
-                cx, cy = x + bw/2.0, y + bh/2.0
-                if not any(abs(cx - mx) < 25 and abs(cy - my) < 25 for mx, my, _ in candidates):
+                cx, cy = x + bw / 2.0, y + bh / 2.0
+                if not any(abs(cx - mx) < min_dist and abs(cy - my) < min_dist for mx, my, _ in candidates):
                     score = solidity - abs(1.0 - aspect) * 0.2
                     candidates.append((cx, cy, score))
 
         if len(candidates) >= 12:
             candidates.sort(key=lambda item: item[2], reverse=True)
             top_12 = [(c[0], c[1]) for c in candidates[:12]]
-            return top_12, f"マーカー12個検出成功"
+            return top_12, "マーカー12個検出成功"
 
     return [(c[0], c[1]) for c in candidates], f"検出数不十分 ({len(candidates)}/12個)"
 
 def auto_orient_and_get_markers(image):
+    small_img = cv2.resize(image, (1500, 1050), interpolation=cv2.INTER_AREA)
     last_markers = []
     last_msg = ""
+
     for rot in [0, 1, 2, 3]:
-        if rot == 0: test_img = image.copy()
-        elif rot == 1: test_img = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
-        elif rot == 2: test_img = cv2.rotate(image, cv2.ROTATE_180)
-        elif rot == 3: test_img = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        if rot == 0:
+            test_small = small_img
+        elif rot == 1:
+            test_small = cv2.rotate(small_img, cv2.ROTATE_90_CLOCKWISE)
+        elif rot == 2:
+            test_small = cv2.rotate(small_img, cv2.ROTATE_180)
+        else:
+            test_small = cv2.rotate(small_img, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
-        h, w = test_img.shape[:2]
-        if w < h: continue
+        h, w = test_small.shape[:2]
+        if w < h:
+            continue
 
-        gray = cv2.cvtColor(test_img, cv2.COLOR_BGR2GRAY)
-        markers, msg = detect_square_markers(gray)
-        last_markers, last_msg = markers, msg
+        gray_small = cv2.cvtColor(test_small, cv2.COLOR_BGR2GRAY)
+        markers_small, msg = detect_square_markers(gray_small, min_dist=12.5)
+        scaled_markers = [(mx * 2.0, my * 2.0) for mx, my in markers_small]
+        last_markers, last_msg = scaled_markers, msg
 
-        if len(markers) == 12:
+        if len(scaled_markers) == 12:
             try:
-                g_exam, g_q1, g_q2 = group_12_markers_robust(markers)
+                g_exam, g_q1, g_q2 = group_12_markers_robust(scaled_markers)
                 left_width = abs(g_exam[1][0] - g_exam[0][0])
                 right_width = abs(g_q2[1][0] - g_q2[0][0])
-                
+
                 if abs(g_exam[0][0] - g_exam[2][0]) < 100 and left_width < right_width:
-                    return test_img, markers, f"向き自動検出完了 (回転:{rot*90}度): {msg}"
+                    if rot == 0:
+                        oriented = image
+                    elif rot == 1:
+                        oriented = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+                    elif rot == 2:
+                        oriented = cv2.rotate(image, cv2.ROTATE_180)
+                    else:
+                        oriented = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                    return oriented, scaled_markers, f"向き自動検出完了 (回転:{rot*90}度): {msg}"
             except Exception:
                 pass
+
     return image, last_markers, f"向き補正不可: {last_msg}"
 
 # ---------------------------------------------------------
-# メイン解析処理
+# メイン解析処理（別スレッド実行対応・軽量デバッグJPEG出力＆即時メモリ解放版）
 # ---------------------------------------------------------
-def analyze_mark_sheet(image_file, max_q=50, num_opts=9):
+def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
     logs = []
-    pil_img = Image.open(image_file)
+    if isinstance(image_source, (bytes, bytearray)):
+        pil_img = Image.open(io.BytesIO(image_source))
+    else:
+        pil_img = Image.open(image_source)
+
     pil_img = ImageOps.exif_transpose(pil_img)
+    if pil_img.mode != "RGB":
+        pil_img = pil_img.convert("RGB")
     image = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
+    pil_img.close()
 
     norm_w, norm_h = 3000, 2100
-    image = cv2.resize(image, (norm_w, norm_h))
+    image = cv2.resize(image, (norm_w, norm_h), interpolation=cv2.INTER_AREA)
 
     oriented_img, markers, orient_msg = auto_orient_and_get_markers(image)
     logs.append(orient_msg)
     
     gray = cv2.cvtColor(oriented_img, cv2.COLOR_BGR2GRAY)
-    debug_main = oriented_img.copy()
 
     def warp_block(pts_4, target_w, target_h):
         ordered_pts = order_points(pts_4)
@@ -1145,14 +1121,13 @@ def analyze_mark_sheet(image_file, max_q=50, num_opts=9):
     recognized_test_id = "00"
     recognized_exam_id = "0000"
     recognized_answers = {f'Q{i}': "未マーク/無効" for i in range(1, max_q + 1)}
-    img_exam_debug, img_q1_debug, img_q2_debug = None, None, None
+    img_exam_bytes, img_q1_bytes, img_q2_bytes = None, None, None
 
     if len(markers) == 12:
         try:
             g_exam, g_q1, g_q2 = group_12_markers_robust(markers)
 
             bin_exam, color_exam = warp_block(g_exam, 600, 1600)
-            img_exam_debug = color_exam.copy()
             digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
             parsed_digits = []
             
@@ -1174,14 +1149,14 @@ def analyze_mark_sheet(image_file, max_q=50, num_opts=9):
                     cnt = cv2.countNonZero(roi)
                     counts.append(cnt)
                     boxes.append((x1, y1, x2, y2))
-                    cv2.rectangle(img_exam_debug, (x1, y1), (x2, y2), (255, 165, 0), 1)
+                    cv2.rectangle(color_exam, (x1, y1), (x2, y2), (255, 165, 0), 1)
 
                 max_cnt = max(counts)
                 if max_cnt > 150: 
                     best_idx = counts.index(max_cnt)
                     best_d = digits[best_idx]
                     best_box = boxes[best_idx]
-                    cv2.rectangle(img_exam_debug, (best_box[0], best_box[1]), (best_box[2], best_box[3]), (0, 255, 0), -1)
+                    cv2.rectangle(color_exam, (best_box[0], best_box[1]), (best_box[2], best_box[3]), (0, 255, 0), -1)
                 else:
                     best_d = "0"
                     
@@ -1190,9 +1165,10 @@ def analyze_mark_sheet(image_file, max_q=50, num_opts=9):
             recognized_test_id = "".join(parsed_digits[:2])
             recognized_exam_id = "".join(parsed_digits[2:])
             logs.append(f"IDブロック読み取り完了 -> テストID: {recognized_test_id} / STUDENT ID: {recognized_exam_id}")
+            img_exam_bytes = encode_debug_jpeg(color_exam, max_dim=800, quality=75)
+            del bin_exam, color_exam
 
             def parse_q_range(bin_img, color_img, start_q_idx):
-                debug_img = color_img.copy()
                 qw, qh = bin_img.shape[1], bin_img.shape[0]
                 
                 usable_w = qw * 0.88
@@ -1203,7 +1179,8 @@ def analyze_mark_sheet(image_file, max_q=50, num_opts=9):
 
                 for i in range(25):
                     q_num = start_q_idx + i
-                    if q_num > max_q: break
+                    if q_num > max_q:
+                        break
                     q_key = f'Q{q_num}'
                     
                     cy = y_offset + (i + 0.5) * row_h
@@ -1219,7 +1196,7 @@ def analyze_mark_sheet(image_file, max_q=50, num_opts=9):
                         cnt = cv2.countNonZero(roi)
                         counts.append(cnt)
                         boxes.append((x1, y1, x2, y2))
-                        cv2.rectangle(debug_img, (x1, y1), (x2, y2), (200, 200, 200), 1)
+                        cv2.rectangle(color_img, (x1, y1), (x2, y2), (200, 200, 200), 1)
 
                     max_cnt = max(counts) if counts else 0
                     MIN_PIXELS = 200  
@@ -1232,38 +1209,36 @@ def analyze_mark_sheet(image_file, max_q=50, num_opts=9):
                         
                         if len(sorted_counts) > 1 and sorted_counts[1] > MIN_PIXELS and (max_cnt - sorted_counts[1]) < 100:
                             best_opt = "重複マーク"
-                            cv2.rectangle(debug_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 0, 255), -1)
+                            cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 0, 255), -1)
                         else:
                             best_opt = best_idx + 1
-                            cv2.rectangle(debug_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 255, 0), -1)
+                            cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 255, 0), -1)
 
                     recognized_answers[q_key] = best_opt
-                return debug_img
+                return encode_debug_jpeg(color_img, max_dim=850, quality=75)
 
             bin_q1, color_q1 = warp_block(g_q1, 950, 1600)
-            img_q1_debug = parse_q_range(bin_q1, color_q1, 1)
+            img_q1_bytes = parse_q_range(bin_q1, color_q1, 1)
+            del bin_q1, color_q1
 
             if max_q >= 26:
                 bin_q2, color_q2 = warp_block(g_q2, 950, 1600)
-                img_q2_debug = parse_q_range(bin_q2, color_q2, 26)
+                img_q2_bytes = parse_q_range(bin_q2, color_q2, 26)
+                del bin_q2, color_q2
 
         except Exception as e:
             logs.append(f"解析エラー: {e}")
     else:
-        logs.append(f"エラー: 四角マーカーが12個正しく検出されませんでした。")
+        logs.append("エラー: 四角マーカーが12個正しく検出されませんでした。")
 
-    for m in markers:
-        cv2.circle(debug_main, (int(m[0]), int(m[1])), 25, (0, 255, 0), -1)
+    del image, oriented_img, gray
+    gc.collect()
 
     return recognized_test_id, recognized_exam_id, recognized_answers, \
-           cv2.cvtColor(debug_main, cv2.COLOR_BGR2RGB), \
-           cv2.cvtColor(img_exam_debug, cv2.COLOR_BGR2RGB) if img_exam_debug is not None else None, \
-           cv2.cvtColor(img_q1_debug, cv2.COLOR_BGR2RGB) if img_q1_debug is not None else None, \
-           cv2.cvtColor(img_q2_debug, cv2.COLOR_BGR2RGB) if img_q2_debug is not None else None, \
-           logs
+           img_exam_bytes, img_q1_bytes, img_q2_bytes, logs
 
 # ---------------------------------------------------------
-# 模範解答 AI自動読み取り関数（正答情報のみ抽出・回転対応・厳密JSON出力版）
+# 模範解答 AI自動読み取り関数
 # ---------------------------------------------------------
 def analyze_master_answer_sheet_ai(image_file, api_key, max_q_limit=50, rotate_deg=0):
     if not HAS_GENAI:
@@ -1277,7 +1252,6 @@ def analyze_master_answer_sheet_ai(image_file, api_key, max_q_limit=50, rotate_d
         pil_img = Image.open(image_file)
         pil_img = ImageOps.exif_transpose(pil_img)
 
-        # 指定された角度で画像を回転
         if rotate_deg == 90:
             pil_img = pil_img.rotate(-90, expand=True)
         elif rotate_deg == 270:
@@ -1285,7 +1259,6 @@ def analyze_master_answer_sheet_ai(image_file, api_key, max_q_limit=50, rotate_d
         elif rotate_deg == 180:
             pil_img = pil_img.rotate(180, expand=True)
 
-        # 高解像度画像を長辺1600pxに縮小してアップロードとAI解析を高速化
         if pil_img.mode != "RGB":
             pil_img = pil_img.convert("RGB")
         pil_img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
@@ -1376,15 +1349,14 @@ saved_gemini_key = load_gemini_key()
 if "step" not in st.session_state: st.session_state.step = 1
 if "is_authenticated" not in st.session_state: st.session_state.is_authenticated = False
 if "manual_entry_mode" not in st.session_state: st.session_state.manual_entry_mode = False
+if "uploader_nonce" not in st.session_state: st.session_state.uploader_nonce = 0
 
 mode = st.sidebar.radio("モード選択", ["生徒用", "教員用", "管理者用"])
 
-# 管理者用モードかつ認証済みのときだけ5分無操作の強制切断を除外する（生徒用・教員用は5分無操作で強制切断）
 is_admin_exempt = (mode == "管理者用") and st.session_state.get("is_authenticated", False)
 enforce_server_idle_timeout(is_admin_exempt=is_admin_exempt)
 render_client_idle_watchdog(is_admin_exempt=is_admin_exempt)
 
-# 教員用・管理者用は共通のパスワードで認証
 if mode in ["教員用", "管理者用"]:
     if not st.session_state.is_authenticated:
         st.subheader(f"🔒 {mode}認証")
@@ -1415,27 +1387,33 @@ if mode == "生徒用":
     with tab_student_1:
         if st.session_state.step == 1:
             st.subheader("STEP 1: マークシートの撮影・選択")
-            st.info("📱 下の枠をタップして「撮影」を選ぶと、カメラが起動します。")
+            st.info("📱 下の枠をタップして「撮影」を選ぶと、カメラが起動し**撮影完了と同時に自動で解析画面へ進みます**。")
             
-            uploaded_file = st.file_uploader("撮影するか、マークシート画像を選択してください", type=["jpg", "jpeg", "png"])
+            uploaded_file = st.file_uploader(
+                "撮影するか、マークシート画像を選択してください",
+                type=["jpg", "jpeg", "png"],
+                key=f"sheet_uploader_{st.session_state.uploader_nonce}"
+            )
             
             if uploaded_file is not None:
-                st.image(uploaded_file, caption="選択した画像", width=450)
-                if st.button("この画像を解析して進む ▶", type="primary", use_container_width=True):
-                    with st.spinner("マークを自動読み取り中..."):
-                        test_id, exam_id, answers, debug_main, img_exam, img_q1, img_q2, logs = analyze_mark_sheet(uploaded_file, MAX_Q, NUM_OPTS)
-                        st.session_state.manual_entry_mode = False
-                        st.session_state.uploaded_image = uploaded_file
-                        st.session_state.recognized_test_id = test_id
-                        st.session_state.recognized_exam_id = exam_id
-                        st.session_state.recognized_answers = answers
-                        st.session_state.debug_main = debug_main
-                        st.session_state.img_exam = img_exam
-                        st.session_state.img_q1 = img_q1
-                        st.session_state.img_q2 = img_q2
-                        st.session_state.logs = logs
-                        st.session_state.step = 2
-                        st.rerun()
+                with st.spinner("マークを自動読み取り中...（そのままお待ちください）"):
+                    file_bytes = uploaded_file.getvalue()
+                    executor = get_analysis_executor()
+                    future = executor.submit(analyze_mark_sheet, file_bytes, MAX_Q, NUM_OPTS)
+                    test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result()
+                    del file_bytes
+
+                    st.session_state.manual_entry_mode = False
+                    st.session_state.recognized_test_id = test_id
+                    st.session_state.recognized_exam_id = exam_id
+                    st.session_state.recognized_answers = answers
+                    st.session_state.img_exam = img_exam
+                    st.session_state.img_q1 = img_q1
+                    st.session_state.img_q2 = img_q2
+                    st.session_state.logs = logs
+                    st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+                    st.session_state.step = 2
+                    st.rerun()
 
             st.markdown("---")
             st.caption("📷 画像がうまく認識されない場合や、カメラを使えない場合はこちらから直接入力できます。")
@@ -1843,7 +1821,6 @@ if mode == "生徒用":
                             acc = pd.to_numeric(df_test[corr_col], errors='coerce').mean() * 100
                             question_acc[q] = acc
 
-            # 提出者が10人以上の時のみ「要注意問題」欄を表示
             if submitter_count >= 10:
                 st.markdown("---")
                 st.markdown("##### ⚠️ 要注意問題（全体の正答率が80%以上であなたが間違えた問題）")
@@ -1865,12 +1842,7 @@ if mode == "生徒用":
                 if caution_items:
                     caution_items.sort(key=lambda x: (-x['_acc_num'], x['_q_num']))
                     caution_df = pd.DataFrame([
-                        {
-                            '問題': x['問題'],
-                            '全体正答率': x['全体正答率'],
-                            'あなたの解答': x['あなたの解答'],
-                            '正解': x['正解']
-                        }
+                        {'問題': x['問題'], '全体正答率': x['全体正答率'], 'あなたの解答': x['あなたの解答'], '正解': x['正解']}
                         for x in caution_items
                     ])
                     st.warning(f"多くの受験者が正解している問題（正答率80%以上）のうち、**{len(caution_df)} 問** でミスがあります。優先的に復習しましょう！")
@@ -1889,7 +1861,6 @@ if mode == "生徒用":
                 q = row['問題']
                 status = row['判定']
                 acc = question_acc.get(q, 0.0)
-                
                 if status == '✕' or status == '×':
                     if acc >= 80.0:
                         return ['background-color: #ffebee; color: #b71c1c'] * len(row)
@@ -1914,7 +1885,36 @@ if mode == "生徒用":
         
         if unique_test_ids:
             df_all['TEST ID'] = df_all['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
-            selected_stat_tid = st.selectbox("📌 確認したい TEST ID を選択してください", unique_test_ids, key="student_stat_tid")
+
+            # 2人以上がデータを提出した TEST ID のうち、一番新しい（直近に提出された）回を初期選択にする
+            valid_candidates = []
+            all_candidates = []
+            for tid_cand in unique_test_ids:
+                sub_cand = df_all[df_all['TEST ID'] == tid_cand]
+                cnt_cand = len(sub_cand)
+                latest_dt = ""
+                if '日時' in sub_cand.columns and not sub_cand['日時'].dropna().empty:
+                    latest_dt = str(sub_cand['日時'].dropna().astype(str).max())
+                all_candidates.append((latest_dt, tid_cand))
+                if cnt_cand >= 2:
+                    valid_candidates.append((latest_dt, tid_cand))
+
+            if valid_candidates:
+                valid_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                default_stat_tid = valid_candidates[0][1]
+            elif all_candidates:
+                all_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                default_stat_tid = all_candidates[0][1]
+            else:
+                default_stat_tid = unique_test_ids[-1]
+
+            default_stat_idx = unique_test_ids.index(default_stat_tid) if default_stat_tid in unique_test_ids else 0
+            selected_stat_tid = st.selectbox(
+                "📌 確認したい TEST ID を選択してください",
+                unique_test_ids,
+                index=default_stat_idx,
+                key="student_stat_tid"
+            )
             
             df_test = df_all[df_all['TEST ID'] == selected_stat_tid].copy()
             
@@ -1973,7 +1973,6 @@ if mode == "生徒用":
                     for x in stat_table
                 ])
 
-                # 横幅が間延びしないよう左側の狭いカラムに配置し、各列の幅もスリムに指定
                 col_stat_tbl, _ = st.columns([1.25, 2.75])
                 with col_stat_tbl:
                     st.dataframe(
@@ -2063,21 +2062,9 @@ elif mode == "教員用":
                     avg_sc = round(sub_df['合計点'].mean(), 1)
                     max_sc = int(sub_df['合計点'].max()) if not pd.isna(sub_df['合計点'].max()) else 0
                     min_sc = int(sub_df['合計点'].min()) if not pd.isna(sub_df['合計点'].min()) else 0
-                    class_rows.append({
-                        "クラス": f"{c_code}組",
-                        "提出人数": f"{cnt} 人",
-                        "平均点": f"{avg_sc} 点",
-                        "最高点": f"{max_sc} 点",
-                        "最低点": f"{min_sc} 点"
-                    })
+                    class_rows.append({"クラス": f"{c_code}組", "提出人数": f"{cnt} 人", "平均点": f"{avg_sc} 点", "最高点": f"{max_sc} 点", "最低点": f"{min_sc} 点"})
                 else:
-                    class_rows.append({
-                        "クラス": f"{c_code}組",
-                        "提出人数": "0 人",
-                        "平均点": "-",
-                        "最高点": "-",
-                        "最低点": "-"
-                    })
+                    class_rows.append({"クラス": f"{c_code}組", "提出人数": "0 人", "平均点": "-", "最高点": "-", "最低点": "-"})
 
             other_df = df_cls[~df_cls['クラスコード'].isin(target_classes)]
             if len(other_df) > 0:
@@ -2295,7 +2282,6 @@ elif mode == "管理者用":
         t_max_q = int(t_config.get("max_questions", 37))
         t_total_score = int(t_config.get("total_score", 100))
 
-        # ウィジェットを描画する「前」にのみ session_state を同期する（StreamlitAPIException防止）
         force_reload = st.session_state.pop(f"force_reload_{target_test_id}", False)
         if force_reload or "prev_target_test_id" not in st.session_state or st.session_state.prev_target_test_id != target_test_id:
             st.session_state.prev_target_test_id = target_test_id
@@ -2450,22 +2436,8 @@ elif mode == "管理者用":
             def_start = clamp_session_int(k_sec_s, 1, t_max_q, default_sec.get("start", 1))
             def_end = clamp_session_int(k_sec_e, 1, t_max_q, default_sec.get("end", min(5, t_max_q)))
             
-            s_start = c_s.number_input(
-                "開始問",
-                min_value=1,
-                max_value=t_max_q,
-                value=def_start,
-                step=1,
-                key=k_sec_s
-            )
-            s_end = c_e.number_input(
-                "終了問",
-                min_value=1,
-                max_value=t_max_q,
-                value=def_end,
-                step=1,
-                key=k_sec_e
-            )
+            s_start = c_s.number_input("開始問", min_value=1, max_value=t_max_q, value=def_start, step=1, key=k_sec_s)
+            s_end = c_e.number_input("終了問", min_value=1, max_value=t_max_q, value=def_end, step=1, key=k_sec_e)
             new_sections_list.append({"name": s_name, "start": int(s_start), "end": int(s_end)})
 
         if st.button("大問区切り設定を保存", type="secondary"):
@@ -2538,13 +2510,7 @@ elif mode == "管理者用":
                 if uo_s >= uo_e:
                     st.error("順不同は2問以上の範囲（開始問 < 終了問）を指定してください。")
                 else:
-                    new_rule = {
-                        "type": "unordered_only",
-                        "start": int(uo_s),
-                        "end": int(uo_e),
-                        "points": int(uo_pts),
-                        "partial": is_uo_partial
-                    }
+                    new_rule = {"type": "unordered_only", "start": int(uo_s), "end": int(uo_e), "points": int(uo_pts), "partial": is_uo_partial}
                     if new_rule not in current_rules:
                         current_rules.append(new_rule)
                         save_special_rules(target_test_id, current_rules)
@@ -2628,11 +2594,7 @@ elif mode == "管理者用":
 
             col_cp1, col_cp2 = st.columns([1.8, 2.2])
             with col_cp1:
-                src_test_id = st.selectbox(
-                    "コピー元の TEST ID を選択",
-                    options=copy_candidates,
-                    key=f"copy_src_{target_test_id}"
-                )
+                src_test_id = st.selectbox("コピー元の TEST ID を選択", options=copy_candidates, key=f"copy_src_{target_test_id}")
             with col_cp2:
                 st.write("")
                 st.write("")
@@ -2653,8 +2615,7 @@ elif mode == "管理者用":
                     copied_pts_to_save = {}
                     for i in range(1, copied_max_q + 1):
                         q_k = f'Q{i}'
-                        pt_val = int(src_pts_dict.get(q_k, 2))
-                        copied_pts_to_save[q_k] = pt_val
+                        copied_pts_to_save[q_k] = int(src_pts_dict.get(q_k, 2))
                     save_points_key(target_test_id, copied_pts_to_save)
 
                     st.session_state[f"force_reload_{target_test_id}"] = True
