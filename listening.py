@@ -6,7 +6,6 @@ import os
 import io
 import gc
 import uuid
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 import cv2
@@ -93,61 +92,54 @@ def get_analysis_executor():
     return ThreadPoolExecutor(max_workers=4)
 
 # ---------------------------------------------------------
-# サーバー側：5分間まったく操作がなければプロセスを終了して課金を止める
+# 自動切断設定：
+#   1) 5分間操作がなければ強制切断 (IDLE_TIMEOUT_SEC)
+#   2) 接続開始から10分経過で無条件に強制切断 (MAX_SESSION_SEC)
+#   ※ 管理者用（ログイン済み）のみ作業中のデータ消失防止のため除外
 # ---------------------------------------------------------
-@st.cache_resource
-def start_server_idle_watchdog():
-    state = {"last_active": time.time()}
-    IDLE_LIMIT_SEC = 5 * 60
-
-    def watchdog_loop():
-        while True:
-            time.sleep(15)
-            if time.time() - state["last_active"] >= IDLE_LIMIT_SEC:
-                try:
-                    with FileLock(LOCK_FILE, timeout=5):
-                        os._exit(0)
-                except Exception:
-                    os._exit(0)
-
-    t = threading.Thread(target=watchdog_loop, daemon=True)
-    t.start()
-    return state
-
-_server_state = start_server_idle_watchdog()
-_server_state["last_active"] = time.time()
-
-# ---------------------------------------------------------
-# 5分間無操作時の自動切断処理（生徒用・教員用は有効／管理者用は除外）
-# ---------------------------------------------------------
-IDLE_TIMEOUT_SEC = 5 * 60
+IDLE_TIMEOUT_SEC = 5 * 60   # 5分（300秒）
+MAX_SESSION_SEC = 10 * 60   # 10分（600秒）
 
 def enforce_server_idle_timeout(is_admin_exempt: bool = False):
     prev_exempt = st.session_state.get("prev_is_admin_exempt", False)
     st.session_state["prev_is_admin_exempt"] = is_admin_exempt
+    now_ts = time.time()
 
     if is_admin_exempt:
         st.session_state.pop("idle_timed_out", None)
-        st.session_state["last_user_action_ts"] = time.time()
+        st.session_state.pop("timeout_reason", None)
+        st.session_state["last_user_action_ts"] = now_ts
+        st.session_state["session_start_ts"] = now_ts
         return
 
     if prev_exempt and not is_admin_exempt:
         st.session_state.pop("idle_timed_out", None)
-        st.session_state["last_user_action_ts"] = time.time()
+        st.session_state.pop("timeout_reason", None)
+        st.session_state["last_user_action_ts"] = now_ts
+        st.session_state["session_start_ts"] = now_ts
         return
 
     if st.session_state.get("idle_timed_out", False):
-        st.warning("⏱️ 5分間操作がなかったため、自動切断しました。")
+        reason = st.session_state.get("timeout_reason", "5分間操作がなかったため、自動切断しました。")
+        st.warning(f"⏱️ {reason}")
         st.info("再度利用する場合は、ブラウザの更新（再読み込み）ボタンを押してください。")
         st.stop()
 
-    now_ts = time.time()
+    if "session_start_ts" not in st.session_state:
+        st.session_state["session_start_ts"] = now_ts
+    elif now_ts - st.session_state["session_start_ts"] >= MAX_SESSION_SEC:
+        st.session_state.clear()
+        st.session_state["idle_timed_out"] = True
+        st.session_state["timeout_reason"] = "接続開始から10分が経過したため、自動切断しました。"
+        st.rerun()
+
     if "last_user_action_ts" not in st.session_state:
         st.session_state["last_user_action_ts"] = now_ts
     else:
         if now_ts - st.session_state["last_user_action_ts"] >= IDLE_TIMEOUT_SEC:
             st.session_state.clear()
             st.session_state["idle_timed_out"] = True
+            st.session_state["timeout_reason"] = "5分間操作がなかったため、自動切断しました。"
             st.rerun()
         st.session_state["last_user_action_ts"] = now_ts
 
@@ -159,7 +151,9 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
         (function() {{
             let targetWin = window;
             try {{
-                if (window.parent && window.parent.document) {{
+                if (window.top && window.top.document) {{
+                    targetWin = window.top;
+                }} else if (window.parent && window.parent.document) {{
                     targetWin = window.parent;
                 }}
             }} catch (e) {{
@@ -168,14 +162,46 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
             const targetDoc = targetWin.document;
             const isAdminExempt = {exempt_js};
             const IDLE_TIMEOUT_MS = {IDLE_TIMEOUT_SEC} * 1000;
+            const MAX_SESSION_MS = {MAX_SESSION_SEC} * 1000;
 
-            function disconnectSession() {{
+            // WebSocketの生成を監視し、タイムアウト後の自動再接続を完全にブロックする
+            if (!targetWin._wsHooked && targetWin.WebSocket) {{
+                targetWin._wsHooked = true;
+                targetWin._activeSockets = targetWin._activeSockets || [];
+                const OrigWebSocket = targetWin.WebSocket;
+                targetWin.WebSocket = function(url, protocols) {{
+                    if (targetWin._isTimedOut && !targetWin._adminExempt) {{
+                        throw new Error("Session disconnected due to timeout");
+                    }}
+                    const ws = protocols !== undefined ? new OrigWebSocket(url, protocols) : new OrigWebSocket(url);
+                    targetWin._activeSockets.push(ws);
+                    ws.addEventListener('close', function() {{
+                        targetWin._activeSockets = (targetWin._activeSockets || []).filter(s => s !== ws);
+                    }});
+                    return ws;
+                }};
+                targetWin.WebSocket.prototype = OrigWebSocket.prototype;
+                targetWin.WebSocket.CONNECTING = OrigWebSocket.CONNECTING;
+                targetWin.WebSocket.OPEN = OrigWebSocket.OPEN;
+                targetWin.WebSocket.CLOSING = OrigWebSocket.CLOSING;
+                targetWin.WebSocket.CLOSED = OrigWebSocket.CLOSED;
+            }}
+
+            function disconnectSession(reasonText) {{
                 if (targetWin._isTimedOut || targetWin._adminExempt) return;
                 targetWin._isTimedOut = true;
 
                 if (targetWin._watchdogInterval) {{
                     targetWin.clearInterval(targetWin._watchdogInterval);
                     targetWin._watchdogInterval = null;
+                }}
+
+                // 開いているすべてのWebSocketを閉じてCloud Runへの通信を即座に終了する
+                if (targetWin._activeSockets && Array.isArray(targetWin._activeSockets)) {{
+                    targetWin._activeSockets.forEach(function(ws) {{
+                        try {{ ws.close(1000, "Timeout"); }} catch (e) {{}}
+                    }});
+                    targetWin._activeSockets = [];
                 }}
 
                 for (let i = 1; i < 30000; i++) {{
@@ -206,7 +232,7 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 <div style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
                   <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
                     <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
-                    <p style="color: #475569; line-height: 1.6;">5分間操作がなかったため、サーバーとの通信を終了しました。</p>
+                    <p style="color: #475569; line-height: 1.6;">${{reasonText}}</p>
                     <a href="${{safeReconnectUrl}}" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem;">
                       再接続する
                     </a>
@@ -214,10 +240,15 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 </div>`;
             }}
 
-            function checkIdleExpired() {{
+            function checkTimeouts() {{
                 if (targetWin._isTimedOut || targetWin._adminExempt) return true;
-                if (Date.now() - targetWin._lastActivityTime >= IDLE_TIMEOUT_MS) {{
-                    disconnectSession();
+                const now = Date.now();
+                if (now - targetWin._sessionStartTime >= MAX_SESSION_MS) {{
+                    disconnectSession("接続開始から10分が経過したため、サーバーとの通信を終了しました。");
+                    return true;
+                }}
+                if (now - targetWin._lastActivityTime >= IDLE_TIMEOUT_MS) {{
+                    disconnectSession("5分間操作がなかったため、サーバーとの通信を終了しました。");
                     return true;
                 }}
                 return false;
@@ -228,27 +259,30 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     targetWin._lastActivityTime = Date.now();
                     return;
                 }}
-                if (checkIdleExpired()) return;
+                if (checkTimeouts()) return;
                 targetWin._lastActivityTime = Date.now();
             }}
 
             if (!targetWin._strictIdleListenersBound) {{
                 targetWin._strictIdleListenersBound = true;
                 targetWin._isTimedOut = false;
+                targetWin._sessionStartTime = Date.now();
                 targetWin._lastActivityTime = Date.now();
 
-                ['mousedown', 'touchstart', 'keydown', 'scroll', 'click', 'input', 'change'].forEach(evt => {{
+                // scrollはスマホのバー伸縮等で誤発火するため除外し、実際のユーザー操作のみ検知
+                ['mousedown', 'touchstart', 'keydown', 'click', 'input', 'change'].forEach(evt => {{
                     targetDoc.addEventListener(evt, recordActivity, {{ passive: true, capture: true }});
                 }});
 
-                targetDoc.addEventListener('visibilitychange', checkIdleExpired);
-                targetWin.addEventListener('focus', checkIdleExpired);
-                targetWin.addEventListener('pageshow', checkIdleExpired);
+                targetDoc.addEventListener('visibilitychange', checkTimeouts);
+                targetWin.addEventListener('focus', checkTimeouts);
+                targetWin.addEventListener('pageshow', checkTimeouts);
             }}
 
             if (isAdminExempt) {{
                 targetWin._adminExempt = true;
                 targetWin._lastActivityTime = Date.now();
+                targetWin._sessionStartTime = Date.now();
                 if (targetWin._watchdogInterval) {{
                     targetWin.clearInterval(targetWin._watchdogInterval);
                     targetWin._watchdogInterval = null;
@@ -259,10 +293,11 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
             if (targetWin._adminExempt) {{
                 targetWin._adminExempt = false;
                 targetWin._lastActivityTime = Date.now();
+                targetWin._sessionStartTime = Date.now();
             }}
 
             if (!targetWin._watchdogInterval) {{
-                targetWin._watchdogInterval = targetWin.setInterval(checkIdleExpired, 3000);
+                targetWin._watchdogInterval = targetWin.setInterval(checkTimeouts, 2000);
             }}
         }})();
         </script>
@@ -2167,6 +2202,7 @@ elif mode == "教員用":
 # =========================================================
 elif mode == "管理者用":
     st.header("■ 管理者用 各種設定ダッシュボード")
+    st.warning("💡 管理者用モード中は自動切断が無効になります。作業が終わったらブラウザのタブを閉じるか「生徒用」に切り替えるとサーバーの課金が停止します。")
     tab1, tab0 = st.tabs(["📝 TEST ID別 正答・配点・大問管理", "⚙️ システム・パスワード・データ削除設定"])
     
     with tab0:
