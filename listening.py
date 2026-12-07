@@ -164,20 +164,57 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
             const IDLE_TIMEOUT_MS = {IDLE_TIMEOUT_SEC} * 1000;
             const MAX_SESSION_MS = {MAX_SESSION_SEC} * 1000;
 
-            // WebSocketの生成を監視し、タイムアウト後の自動再接続を完全にブロックする
+            function isBlocked() {{
+                return Boolean(targetWin._isTimedOut && !targetWin._adminExempt);
+            }}
+
+            // 1. WebSocketの生成・既存インスタンスの通信を監視し、タイムアウト後に完全遮断する
             if (!targetWin._wsHooked && targetWin.WebSocket) {{
                 targetWin._wsHooked = true;
-                targetWin._activeSockets = targetWin._activeSockets || [];
+                targetWin._activeSockets = targetWin._activeSockets || new Set();
                 const OrigWebSocket = targetWin.WebSocket;
+
+                function trackSocket(ws) {{
+                    if (!ws) return;
+                    targetWin._activeSockets.add(ws);
+                    try {{
+                        ws.addEventListener('close', function() {{
+                            targetWin._activeSockets.delete(ws);
+                        }});
+                    }} catch (e) {{}}
+                }}
+
+                // ページ初期ロード時に既に確立済みのWebSocketもsend/addEventListener経由で捕捉する
+                const origWsSend = OrigWebSocket.prototype.send;
+                OrigWebSocket.prototype.send = function(data) {{
+                    if (isBlocked()) {{
+                        try {{ this.close(1000, "Session timed out"); }} catch (e) {{}}
+                        return;
+                    }}
+                    trackSocket(this);
+                    return origWsSend.apply(this, arguments);
+                }};
+
+                const origAddEventListener = targetWin.EventTarget && targetWin.EventTarget.prototype.addEventListener;
+                if (origAddEventListener) {{
+                    targetWin.EventTarget.prototype.addEventListener = function(type, listener, options) {{
+                        if (this instanceof OrigWebSocket) {{
+                            if (isBlocked()) {{
+                                try {{ this.close(1000, "Session timed out"); }} catch (e) {{}}
+                                return;
+                            }}
+                            trackSocket(this);
+                        }}
+                        return origAddEventListener.apply(this, arguments);
+                    }};
+                }}
+
                 targetWin.WebSocket = function(url, protocols) {{
-                    if (targetWin._isTimedOut && !targetWin._adminExempt) {{
+                    if (isBlocked()) {{
                         throw new Error("Session disconnected due to timeout");
                     }}
                     const ws = protocols !== undefined ? new OrigWebSocket(url, protocols) : new OrigWebSocket(url);
-                    targetWin._activeSockets.push(ws);
-                    ws.addEventListener('close', function() {{
-                        targetWin._activeSockets = (targetWin._activeSockets || []).filter(s => s !== ws);
-                    }});
+                    trackSocket(ws);
                     return ws;
                 }};
                 targetWin.WebSocket.prototype = OrigWebSocket.prototype;
@@ -185,6 +222,80 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 targetWin.WebSocket.OPEN = OrigWebSocket.OPEN;
                 targetWin.WebSocket.CLOSING = OrigWebSocket.CLOSING;
                 targetWin.WebSocket.CLOSED = OrigWebSocket.CLOSED;
+            }}
+
+            // 2. fetch通信（/_stcore/health や /_stcore/host-config の自動再接続ポーリング）を完全遮断する
+            if (!targetWin._fetchHooked && targetWin.fetch) {{
+                targetWin._fetchHooked = true;
+                targetWin._activeFetchControllers = targetWin._activeFetchControllers || new Set();
+                const origFetch = targetWin.fetch.bind(targetWin);
+
+                targetWin.fetch = function(input, init) {{
+                    if (isBlocked()) {{
+                        return Promise.reject(new DOMException("Session disconnected due to timeout", "AbortError"));
+                    }}
+                    const controller = new AbortController();
+                    targetWin._activeFetchControllers.add(controller);
+
+                    const nextInit = Object.assign({{}}, init || {{}});
+                    if (nextInit.signal && typeof nextInit.signal.addEventListener === "function") {{
+                        if (nextInit.signal.aborted) {{
+                            controller.abort();
+                        }} else {{
+                            nextInit.signal.addEventListener("abort", function() {{
+                                controller.abort();
+                            }}, {{ once: true }});
+                        }}
+                    }}
+                    nextInit.signal = controller.signal;
+
+                    return origFetch(input, nextInit).finally(function() {{
+                        targetWin._activeFetchControllers.delete(controller);
+                    }});
+                }};
+            }}
+
+            // 3. XMLHttpRequest通信も完全遮断する
+            if (!targetWin._xhrHooked && targetWin.XMLHttpRequest) {{
+                targetWin._xhrHooked = true;
+                targetWin._activeXhrs = targetWin._activeXhrs || new Set();
+                const OrigXHR = targetWin.XMLHttpRequest;
+                const origXhrOpen = OrigXHR.prototype.open;
+                const origXhrSend = OrigXHR.prototype.send;
+
+                OrigXHR.prototype.open = function() {{
+                    if (isBlocked()) {{
+                        throw new Error("Session disconnected due to timeout");
+                    }}
+                    return origXhrOpen.apply(this, arguments);
+                }};
+
+                OrigXHR.prototype.send = function() {{
+                    if (isBlocked()) {{
+                        try {{ this.abort(); }} catch (e) {{}}
+                        throw new Error("Session disconnected due to timeout");
+                    }}
+                    const xhr = this;
+                    targetWin._activeXhrs.add(xhr);
+                    try {{
+                        xhr.addEventListener("loadend", function() {{
+                            targetWin._activeXhrs.delete(xhr);
+                        }}, {{ once: true }});
+                    }} catch (e) {{}}
+                    return origXhrSend.apply(this, arguments);
+                }};
+            }}
+
+            // 4. navigator.sendBeacon も遮断する
+            if (!targetWin._beaconHooked && targetWin.navigator && typeof targetWin.navigator.sendBeacon === "function") {{
+                targetWin._beaconHooked = true;
+                const origSendBeacon = targetWin.navigator.sendBeacon.bind(targetWin.navigator);
+                targetWin.navigator.sendBeacon = function(url, data) {{
+                    if (isBlocked()) {{
+                        return false;
+                    }}
+                    return origSendBeacon(url, data);
+                }};
             }}
 
             function disconnectSession(reasonText) {{
@@ -196,15 +307,31 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     targetWin._watchdogInterval = null;
                 }}
 
+                // 実行中のすべてのfetchを即座にabort
+                if (targetWin._activeFetchControllers) {{
+                    targetWin._activeFetchControllers.forEach(function(ctrl) {{
+                        try {{ ctrl.abort(); }} catch (e) {{}}
+                    }});
+                    targetWin._activeFetchControllers.clear();
+                }}
+
+                // 実行中のすべてのXHRを即座にabort
+                if (targetWin._activeXhrs) {{
+                    targetWin._activeXhrs.forEach(function(xhr) {{
+                        try {{ xhr.abort(); }} catch (e) {{}}
+                    }});
+                    targetWin._activeXhrs.clear();
+                }}
+
                 // 開いているすべてのWebSocketを閉じてCloud Runへの通信を即座に終了する
-                if (targetWin._activeSockets && Array.isArray(targetWin._activeSockets)) {{
+                if (targetWin._activeSockets) {{
                     targetWin._activeSockets.forEach(function(ws) {{
                         try {{ ws.close(1000, "Timeout"); }} catch (e) {{}}
                     }});
-                    targetWin._activeSockets = [];
+                    targetWin._activeSockets.clear();
                 }}
 
-                for (let i = 1; i < 30000; i++) {{
+                for (let i = 1; i < 50000; i++) {{
                     try {{ targetWin.clearTimeout(i); }} catch (e) {{}}
                     try {{ targetWin.clearInterval(i); }} catch (e) {{}}
                 }}
@@ -221,23 +348,38 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     .replace(/</g, "&lt;")
                     .replace(/>/g, "&gt;");
 
-                const rootEl = targetDoc.getElementById("root");
-                if (rootEl) {{
-                    try {{ rootEl.remove(); }} catch (e) {{}}
-                }}
+                const offlineHtml = `<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>自動切断しました</title>
+</head>
+<body style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
+  <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
+    <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
+    <p style="color: #475569; line-height: 1.6;">${{reasonText}}</p>
+    <a href="${{safeReconnectUrl}}" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem;">
+      再接続する
+    </a>
+  </div>
+</body>
+</html>`;
 
-                targetDoc.body.style.margin = "0";
-                targetDoc.body.style.background = "#f8fafc";
-                targetDoc.body.innerHTML = `
-                <div style="font-family: sans-serif; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; background: #f8fafc; color: #1e293b; text-align: center;">
-                  <div style="background: white; padding: 2rem; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); max-width: 420px; margin: 1rem;">
-                    <h2 style="margin-top: 0; color: #0f172a;">⏱️ 自動切断しました</h2>
-                    <p style="color: #475569; line-height: 1.6;">${{reasonText}}</p>
-                    <a href="${{safeReconnectUrl}}" style="display: inline-block; background: #2563eb; color: white; text-decoration: none; padding: 0.85rem 1.8rem; font-size: 1rem; border-radius: 8px; font-weight: bold; margin-top: 0.5rem;">
-                      再接続する
-                    </a>
-                  </div>
-                </div>`;
+                // document.open()でStreamlitのJS実行環境と残存通信をブラウザレベルで完全に破棄する
+                try {{
+                    targetDoc.open();
+                    targetDoc.write(offlineHtml);
+                    targetDoc.close();
+                }} catch (e) {{
+                    const rootEl = targetDoc.getElementById("root");
+                    if (rootEl) {{
+                        try {{ rootEl.remove(); }} catch (err) {{}}
+                    }}
+                    targetDoc.body.style.margin = "0";
+                    targetDoc.body.style.background = "#f8fafc";
+                    targetDoc.body.innerHTML = offlineHtml;
+                }}
             }}
 
             function checkTimeouts() {{
