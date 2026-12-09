@@ -7,6 +7,7 @@ import io
 import gc
 import uuid
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 import cv2
 import numpy as np
@@ -85,11 +86,54 @@ GEMINI_KEY_FILE = os.path.join(DATA_DIR, "gemini_key.json")
 st.set_page_config(page_title="共通テスト採点・集計システム", layout="wide")
 
 # ---------------------------------------------------------
-# 画像解析用バックグラウンドスレッドプール（通信スレッドのブロック防止）
+# 画像解析用バックグラウンド順番待ち・同時実行数制御（40〜120人同時アクセス対策）
 # ---------------------------------------------------------
+MAX_CONCURRENT_ANALYSIS = 2
+MAX_QUEUE_WAIT_SEC = 45.0
+
+class AnalysisQueueManager:
+    def __init__(self, max_concurrent=MAX_CONCURRENT_ANALYSIS):
+        self.max_concurrent = max_concurrent
+        self.semaphore = threading.Semaphore(max_concurrent)
+        self.executor = ThreadPoolExecutor(max_workers=max_concurrent)
+        self._lock = threading.Lock()
+        self._active_count = 0
+        self._waiting_count = 0
+
+    def get_stats(self):
+        with self._lock:
+            return self._active_count, self._waiting_count
+
+    def _run_with_slot(self, fn, *args, **kwargs):
+        acquired = self.semaphore.acquire(timeout=MAX_QUEUE_WAIT_SEC)
+        with self._lock:
+            self._waiting_count = max(0, self._waiting_count - 1)
+            if acquired:
+                self._active_count += 1
+        if not acquired:
+            raise TimeoutError("アクセスが集中しているため待機時間を超えました。数秒おいて再度お試しください。")
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            with self._lock:
+                self._active_count = max(0, self._active_count - 1)
+            self.semaphore.release()
+
+    def submit(self, fn, *args, **kwargs):
+        with self._lock:
+            self._waiting_count += 1
+            queue_pos = self._active_count + self._waiting_count
+        try:
+            future = self.executor.submit(self._run_with_slot, fn, *args, **kwargs)
+            return future, queue_pos
+        except Exception:
+            with self._lock:
+                self._waiting_count = max(0, self._waiting_count - 1)
+            raise
+
 @st.cache_resource
-def get_analysis_executor():
-    return ThreadPoolExecutor(max_workers=4)
+def get_analysis_queue_manager():
+    return AnalysisQueueManager(max_concurrent=MAX_CONCURRENT_ANALYSIS)
 
 # ---------------------------------------------------------
 # 自動切断設定：
@@ -939,10 +983,7 @@ def _remove_matching_student_records(t_norm, s_norm):
                         else:
                             df_rem.to_csv(DATA_FILE, index=False, encoding='utf-8-sig')
 
-def safe_read_csv(filepath):
-    if filepath != DATA_FILE:
-        return _read_single_csv_file(filepath)
-
+def _read_all_results_uncached():
     dfs = []
     if os.path.exists(DATA_FILE):
         df_leg = _read_single_csv_file(DATA_FILE)
@@ -966,6 +1007,21 @@ def safe_read_csv(filepath):
         return pd.DataFrame()
     return pd.concat(dfs, ignore_index=True)
 
+@st.cache_data(ttl=5, show_spinner=False)
+def safe_read_csv_cached():
+    return _read_all_results_uncached()
+
+def clear_results_read_cache():
+    try:
+        safe_read_csv_cached.clear()
+    except Exception:
+        pass
+
+def safe_read_csv(filepath):
+    if filepath != DATA_FILE:
+        return _read_single_csv_file(filepath)
+    return _read_all_results_uncached()
+
 def get_clean_unique_test_ids(df):
     if df.empty or 'TEST ID' not in df.columns:
         return []
@@ -979,6 +1035,7 @@ def save_test_result_to_csv(row_data, overwrite=False):
         s_norm = str(row_data.get('STUDENT ID', '')).strip().replace('.0', '').zfill(4)
         _remove_matching_student_records(t_norm, s_norm)
     _write_individual_result_file(row_data)
+    clear_results_read_cache()
 
 def delete_rows_from_csv(record_uids_to_delete):
     legacy_indices = []
@@ -1140,7 +1197,7 @@ def import_student_results_file(uploaded_file, replace_existing=False):
         return False, f"成績データの読み込みエラー: {e}"
 
 # ---------------------------------------------------------
-# 4頂点の自動正規化ソート＆画像解析（省メモリ・高速化版）
+# 4頂点の自動正規化ソート＆画像解析（超省メモリ・即時メモリ解放版）
 # ---------------------------------------------------------
 def encode_debug_jpeg(bgr_img, max_dim=850, quality=75):
     if bgr_img is None:
@@ -1149,9 +1206,10 @@ def encode_debug_jpeg(bgr_img, max_dim=850, quality=75):
     scale = min(1.0, float(max_dim) / float(max(h, w)))
     if scale < 1.0:
         resized = cv2.resize(bgr_img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode('.jpg', resized, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        del resized
     else:
-        resized = bgr_img
-    ok, buf = cv2.imencode('.jpg', resized, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        ok, buf = cv2.imencode('.jpg', bgr_img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
     return bytes(buf) if ok else None
 
 def order_points(pts):
@@ -1172,26 +1230,29 @@ def group_12_markers_robust(markers):
     markers_by_y = sorted(markers, key=lambda m: m[1])
     top_6 = sorted(markers_by_y[:6], key=lambda m: m[0])
     bot_6 = sorted(markers_by_y[6:], key=lambda m: m[0])
-    
+
     group_exam = [top_6[0], top_6[1], bot_6[0], bot_6[1]]
     group_q1   = [top_6[2], top_6[3], bot_6[2], bot_6[3]]
     group_q2   = [top_6[4], top_6[5], bot_6[4], bot_6[5]]
-    
+
     return group_exam, group_q1, group_q2
 
 def detect_square_markers(gray_img, min_dist=12.5):
     norm_h, norm_w = gray_img.shape
     blurred = cv2.GaussianBlur(gray_img, (5, 5), 0)
-    
-    thresh_methods = [
-        cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1],
-        cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 5),
-        cv2.threshold(blurred, 90, 255, cv2.THRESH_BINARY_INV)[1],
-    ]
 
     candidates = []
-    for thresh in thresh_methods:
+    for method_idx in range(3):
+        if method_idx == 0:
+            thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
+        elif method_idx == 1:
+            thresh = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 5)
+        else:
+            thresh = cv2.threshold(blurred, 90, 255, cv2.THRESH_BINARY_INV)[1]
+
         contours, _ = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        del thresh
+
         candidates = []
         for c in contours:
             x, y, bw, bh = cv2.boundingRect(c)
@@ -1210,8 +1271,10 @@ def detect_square_markers(gray_img, min_dist=12.5):
         if len(candidates) >= 12:
             candidates.sort(key=lambda item: item[2], reverse=True)
             top_12 = [(c[0], c[1]) for c in candidates[:12]]
+            del blurred
             return top_12, "マーカー12個検出成功"
 
+    del blurred
     return [(c[0], c[1]) for c in candidates], f"検出数不十分 ({len(candidates)}/12個)"
 
 def auto_orient_and_get_markers(image):
@@ -1219,200 +1282,253 @@ def auto_orient_and_get_markers(image):
     last_markers = []
     last_msg = ""
 
-    for rot in [0, 1, 2, 3]:
-        if rot == 0:
-            test_small = small_img
-        elif rot == 1:
-            test_small = cv2.rotate(small_img, cv2.ROTATE_90_CLOCKWISE)
-        elif rot == 2:
-            test_small = cv2.rotate(small_img, cv2.ROTATE_180)
-        else:
-            test_small = cv2.rotate(small_img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    try:
+        for rot in [0, 1, 2, 3]:
+            if rot == 0:
+                test_small = small_img
+            elif rot == 1:
+                test_small = cv2.rotate(small_img, cv2.ROTATE_90_CLOCKWISE)
+            elif rot == 2:
+                test_small = cv2.rotate(small_img, cv2.ROTATE_180)
+            else:
+                test_small = cv2.rotate(small_img, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
-        h, w = test_small.shape[:2]
-        if w < h:
-            continue
+            h, w = test_small.shape[:2]
+            if w < h:
+                if rot != 0:
+                    del test_small
+                continue
 
-        gray_small = cv2.cvtColor(test_small, cv2.COLOR_BGR2GRAY)
-        markers_small, msg = detect_square_markers(gray_small, min_dist=12.5)
-        scaled_markers = [(mx * 2.0, my * 2.0) for mx, my in markers_small]
-        last_markers, last_msg = scaled_markers, msg
+            gray_small = cv2.cvtColor(test_small, cv2.COLOR_BGR2GRAY)
+            if rot != 0:
+                del test_small
 
-        if len(scaled_markers) == 12:
-            try:
-                g_exam, g_q1, g_q2 = group_12_markers_robust(scaled_markers)
-                left_width = abs(g_exam[1][0] - g_exam[0][0])
-                right_width = abs(g_q2[1][0] - g_q2[0][0])
+            markers_small, msg = detect_square_markers(gray_small, min_dist=12.5)
+            del gray_small
 
-                if abs(g_exam[0][0] - g_exam[2][0]) < 100 and left_width < right_width:
-                    if rot == 0:
-                        oriented = image
-                    elif rot == 1:
-                        oriented = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
-                    elif rot == 2:
-                        oriented = cv2.rotate(image, cv2.ROTATE_180)
-                    else:
-                        oriented = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                    return oriented, scaled_markers, f"向き自動検出完了 (回転:{rot*90}度): {msg}"
-            except Exception:
-                pass
+            scaled_markers = [(mx * 2.0, my * 2.0) for mx, my in markers_small]
+            last_markers, last_msg = scaled_markers, msg
+
+            if len(scaled_markers) == 12:
+                try:
+                    g_exam, g_q1, g_q2 = group_12_markers_robust(scaled_markers)
+                    left_width = abs(g_exam[1][0] - g_exam[0][0])
+                    right_width = abs(g_q2[1][0] - g_q2[0][0])
+
+                    if abs(g_exam[0][0] - g_exam[2][0]) < 100 and left_width < right_width:
+                        if rot == 0:
+                            oriented = image
+                        elif rot == 1:
+                            oriented = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+                        elif rot == 2:
+                            oriented = cv2.rotate(image, cv2.ROTATE_180)
+                        else:
+                            oriented = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                        return oriented, scaled_markers, f"向き自動検出完了 (回転:{rot*90}度): {msg}"
+                except Exception:
+                    pass
+    finally:
+        del small_img
 
     return image, last_markers, f"向き補正不可: {last_msg}"
 
 # ---------------------------------------------------------
-# メイン解析処理（別スレッド実行対応・軽量デバッグJPEG出力＆即時メモリ解放版）
+# メイン解析処理（別スレッド実行対応・超省メモリ読み込み＆即時解放版）
 # ---------------------------------------------------------
 def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
     logs = []
-    if isinstance(image_source, (bytes, bytearray)):
-        pil_img = Image.open(io.BytesIO(image_source))
-    else:
-        pil_img = Image.open(image_source)
-
-    pil_img = ImageOps.exif_transpose(pil_img)
-    if pil_img.mode != "RGB":
-        pil_img = pil_img.convert("RGB")
-    image = cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR)
-    pil_img.close()
-
-    norm_w, norm_h = 3000, 2100
-    image = cv2.resize(image, (norm_w, norm_h), interpolation=cv2.INTER_AREA)
-
-    oriented_img, markers, orient_msg = auto_orient_and_get_markers(image)
-    logs.append(orient_msg)
-    
-    gray = cv2.cvtColor(oriented_img, cv2.COLOR_BGR2GRAY)
-
-    def warp_block(pts_4, target_w, target_h):
-        ordered_pts = order_points(pts_4)
-        pts_src = np.array(ordered_pts, dtype="float32")
-        pts_dst = np.array([[0, 0], [target_w - 1, 0], [0, target_h - 1], [target_w - 1, target_h - 1]], dtype="float32")
-        
-        M = cv2.getPerspectiveTransform(pts_src, pts_dst)
-        warped_g = cv2.warpPerspective(gray, M, (target_w, target_h))
-        warped_c = cv2.warpPerspective(oriented_img, M, (target_w, target_h))
-        
-        _, bin_out = cv2.threshold(warped_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        return bin_out, warped_c
-
     recognized_test_id = "00"
     recognized_exam_id = "0000"
     recognized_answers = {f'Q{i}': "未マーク/無効" for i in range(1, max_q + 1)}
     img_exam_bytes, img_q1_bytes, img_q2_bytes = None, None, None
 
-    if len(markers) == 12:
+    pil_img = None
+    image = None
+    oriented_img = None
+    gray = None
+
+    try:
+        if isinstance(image_source, (bytes, bytearray)):
+            pil_img = Image.open(io.BytesIO(image_source))
+        else:
+            pil_img = Image.open(image_source)
+
+        norm_w, norm_h = 3000, 2100
         try:
-            g_exam, g_q1, g_q2 = group_12_markers_robust(markers)
+            pil_img.draft("RGB", (norm_w, norm_h))
+        except Exception:
+            pass
 
-            bin_exam, color_exam = warp_block(g_exam, 600, 1600)
-            digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
-            parsed_digits = []
-            
-            col_w = 600.0 / 6.0
-            row_h = (1600.0 - 90.0) / 10.0
-            y_offset = 45.0
+        pil_img = ImageOps.exif_transpose(pil_img)
+        if pil_img.width > norm_w or pil_img.height > norm_h:
+            pil_img.thumbnail((norm_w, norm_h), Image.Resampling.BILINEAR)
+        if pil_img.mode != "RGB":
+            pil_img = pil_img.convert("RGB")
 
-            for col_idx in range(6):
-                cx = (col_idx + 0.5) * col_w
-                counts = []
-                boxes = []
-                
-                for row_idx in range(10):
-                    cy = y_offset + (row_idx + 0.5) * row_h
-                    x1, x2 = int(cx - col_w * 0.2), int(cx + col_w * 0.2)
-                    y1, y2 = int(cy - row_h * 0.2), int(cy + row_h * 0.2)
-                    
-                    roi = bin_exam[y1:y2, x1:x2]
-                    cnt = cv2.countNonZero(roi)
-                    counts.append(cnt)
-                    boxes.append((x1, y1, x2, y2))
-                    cv2.rectangle(color_exam, (x1, y1), (x2, y2), (255, 165, 0), 1)
+        image = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
+        pil_img.close()
+        pil_img = None
 
-                max_cnt = max(counts)
-                if max_cnt > 150: 
-                    best_idx = counts.index(max_cnt)
-                    best_d = digits[best_idx]
-                    best_box = boxes[best_idx]
-                    cv2.rectangle(color_exam, (best_box[0], best_box[1]), (best_box[2], best_box[3]), (0, 255, 0), -1)
+        if (image.shape[1], image.shape[0]) != (norm_w, norm_h):
+            resized_norm = cv2.resize(image, (norm_w, norm_h), interpolation=cv2.INTER_AREA)
+            del image
+            image = resized_norm
+
+        oriented_img, markers, orient_msg = auto_orient_and_get_markers(image)
+        if oriented_img is not image:
+            del image
+            image = None
+        logs.append(orient_msg)
+
+        gray = cv2.cvtColor(oriented_img, cv2.COLOR_BGR2GRAY)
+
+        def warp_block(pts_4, target_w, target_h):
+            ordered_pts = order_points(pts_4)
+            pts_src = np.array(ordered_pts, dtype="float32")
+            pts_dst = np.array([[0, 0], [target_w - 1, 0], [0, target_h - 1], [target_w - 1, target_h - 1]], dtype="float32")
+
+            M = cv2.getPerspectiveTransform(pts_src, pts_dst)
+            warped_g = cv2.warpPerspective(gray, M, (target_w, target_h))
+            warped_c = cv2.warpPerspective(oriented_img, M, (target_w, target_h))
+
+            _, bin_out = cv2.threshold(warped_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            del warped_g
+            return bin_out, warped_c
+
+        if len(markers) == 12:
+            try:
+                g_exam, g_q1, g_q2 = group_12_markers_robust(markers)
+
+                bin_exam, color_exam = warp_block(g_exam, 600, 1600)
+                bin_q1, color_q1 = warp_block(g_q1, 950, 1600)
+                if max_q >= 26:
+                    bin_q2, color_q2 = warp_block(g_q2, 950, 1600)
                 else:
-                    best_d = "0"
-                    
-                parsed_digits.append(best_d)
-                
-            recognized_test_id = "".join(parsed_digits[:2])
-            recognized_exam_id = "".join(parsed_digits[2:])
-            logs.append(f"IDブロック読み取り完了 -> テストID: {recognized_test_id} / STUDENT ID: {recognized_exam_id}")
-            img_exam_bytes = encode_debug_jpeg(color_exam, max_dim=800, quality=75)
-            del bin_exam, color_exam
+                    bin_q2, color_q2 = None, None
 
-            def parse_q_range(bin_img, color_img, start_q_idx):
-                qw, qh = bin_img.shape[1], bin_img.shape[0]
-                
-                usable_w = qw * 0.88
-                x_start_offset = qw * 0.08
-                col_w = usable_w / float(num_opts)
-                row_h = (qh - 70.0) / 25.0
-                y_offset = 35.0
+                # 3ブロック切り出し完了後、元画像・グレースケール画像を即座に解放
+                if oriented_img is not None:
+                    del oriented_img
+                    oriented_img = None
+                if image is not None:
+                    del image
+                    image = None
+                if gray is not None:
+                    del gray
+                    gray = None
 
-                for i in range(25):
-                    q_num = start_q_idx + i
-                    if q_num > max_q:
-                        break
-                    q_key = f'Q{q_num}'
-                    
-                    cy = y_offset + (i + 0.5) * row_h
+                digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+                parsed_digits = []
+
+                col_w = 600.0 / 6.0
+                row_h = (1600.0 - 90.0) / 10.0
+                y_offset = 45.0
+
+                for col_idx in range(6):
+                    cx = (col_idx + 0.5) * col_w
                     counts = []
                     boxes = []
-                    
-                    for opt in range(1, num_opts + 1):
-                        cx = x_start_offset + (opt - 0.5) * col_w
-                        x1, x2 = int(cx - col_w * 0.15), int(cx + col_w * 0.15)
+
+                    for row_idx in range(10):
+                        cy = y_offset + (row_idx + 0.5) * row_h
+                        x1, x2 = int(cx - col_w * 0.2), int(cx + col_w * 0.2)
                         y1, y2 = int(cy - row_h * 0.2), int(cy + row_h * 0.2)
-                        
-                        roi = bin_img[y1:y2, x1:x2]
+
+                        roi = bin_exam[y1:y2, x1:x2]
                         cnt = cv2.countNonZero(roi)
                         counts.append(cnt)
                         boxes.append((x1, y1, x2, y2))
-                        cv2.rectangle(color_img, (x1, y1), (x2, y2), (200, 200, 200), 1)
+                        cv2.rectangle(color_exam, (x1, y1), (x2, y2), (255, 165, 0), 1)
 
-                    max_cnt = max(counts) if counts else 0
-                    MIN_PIXELS = 200  
-                    
-                    if max_cnt < MIN_PIXELS:
-                        best_opt = "未マーク/無効"
-                    else:
+                    max_cnt = max(counts)
+                    if max_cnt > 150:
                         best_idx = counts.index(max_cnt)
-                        sorted_counts = sorted(counts, reverse=True)
-                        
-                        if len(sorted_counts) > 1 and sorted_counts[1] > MIN_PIXELS and (max_cnt - sorted_counts[1]) < 100:
-                            best_opt = "重複マーク"
-                            cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 0, 255), -1)
+                        best_d = digits[best_idx]
+                        best_box = boxes[best_idx]
+                        cv2.rectangle(color_exam, (best_box[0], best_box[1]), (best_box[2], best_box[3]), (0, 255, 0), -1)
+                    else:
+                        best_d = "0"
+
+                    parsed_digits.append(best_d)
+
+                recognized_test_id = "".join(parsed_digits[:2])
+                recognized_exam_id = "".join(parsed_digits[2:])
+                logs.append(f"IDブロック読み取り完了 -> テストID: {recognized_test_id} / STUDENT ID: {recognized_exam_id}")
+                img_exam_bytes = encode_debug_jpeg(color_exam, max_dim=800, quality=75)
+                del bin_exam, color_exam
+
+                def parse_q_range(bin_img, color_img, start_q_idx):
+                    qw, qh = bin_img.shape[1], bin_img.shape[0]
+
+                    usable_w = qw * 0.88
+                    x_start_offset = qw * 0.08
+                    col_w = usable_w / float(num_opts)
+                    row_h = (qh - 70.0) / 25.0
+                    y_offset = 35.0
+
+                    for i in range(25):
+                        q_num = start_q_idx + i
+                        if q_num > max_q:
+                            break
+                        q_key = f'Q{q_num}'
+
+                        cy = y_offset + (i + 0.5) * row_h
+                        counts = []
+                        boxes = []
+
+                        for opt in range(1, num_opts + 1):
+                            cx = x_start_offset + (opt - 0.5) * col_w
+                            x1, x2 = int(cx - col_w * 0.15), int(cx + col_w * 0.15)
+                            y1, y2 = int(cy - row_h * 0.2), int(cy + row_h * 0.2)
+
+                            roi = bin_img[y1:y2, x1:x2]
+                            cnt = cv2.countNonZero(roi)
+                            counts.append(cnt)
+                            boxes.append((x1, y1, x2, y2))
+                            cv2.rectangle(color_img, (x1, y1), (x2, y2), (200, 200, 200), 1)
+
+                        max_cnt = max(counts) if counts else 0
+                        MIN_PIXELS = 200
+
+                        if max_cnt < MIN_PIXELS:
+                            best_opt = "未マーク/無効"
                         else:
-                            best_opt = best_idx + 1
-                            cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 255, 0), -1)
+                            best_idx = counts.index(max_cnt)
+                            sorted_counts = sorted(counts, reverse=True)
 
-                    recognized_answers[q_key] = best_opt
-                return encode_debug_jpeg(color_img, max_dim=850, quality=75)
+                            if len(sorted_counts) > 1 and sorted_counts[1] > MIN_PIXELS and (max_cnt - sorted_counts[1]) < 100:
+                                best_opt = "重複マーク"
+                                cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 0, 255), -1)
+                            else:
+                                best_opt = best_idx + 1
+                                cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 255, 0), -1)
 
-            bin_q1, color_q1 = warp_block(g_q1, 950, 1600)
-            img_q1_bytes = parse_q_range(bin_q1, color_q1, 1)
-            del bin_q1, color_q1
+                        recognized_answers[q_key] = best_opt
+                    return encode_debug_jpeg(color_img, max_dim=850, quality=75)
 
-            if max_q >= 26:
-                bin_q2, color_q2 = warp_block(g_q2, 950, 1600)
-                img_q2_bytes = parse_q_range(bin_q2, color_q2, 26)
-                del bin_q2, color_q2
+                img_q1_bytes = parse_q_range(bin_q1, color_q1, 1)
+                del bin_q1, color_q1
 
-        except Exception as e:
-            logs.append(f"解析エラー: {e}")
-    else:
-        logs.append("エラー: 四角マーカーが12個正しく検出されませんでした。")
+                if bin_q2 is not None and color_q2 is not None:
+                    img_q2_bytes = parse_q_range(bin_q2, color_q2, 26)
+                    del bin_q2, color_q2
 
-    del image, oriented_img, gray
-    gc.collect()
+            except Exception as e:
+                logs.append(f"解析エラー: {e}")
+        else:
+            logs.append("エラー: 四角マーカーが12個正しく検出されませんでした。")
+    except Exception as outer_e:
+        logs.append(f"画像読み込みエラー: {outer_e}")
+    finally:
+        if pil_img is not None:
+            try:
+                pil_img.close()
+            except Exception:
+                pass
+        del pil_img, image, oriented_img, gray
+        gc.collect()
 
-    return recognized_test_id, recognized_exam_id, recognized_answers, \
-           img_exam_bytes, img_q1_bytes, img_q2_bytes, logs
+    return recognized_test_id, recognized_exam_id, recognized_answers,            img_exam_bytes, img_q1_bytes, img_q2_bytes, logs
 
 # ---------------------------------------------------------
 # 模範解答 AI自動読み取り関数
@@ -1573,13 +1689,18 @@ if mode == "生徒用":
             )
             
             if uploaded_file is not None:
-                with st.spinner("マークを自動読み取り中...（そのままお待ちください）"):
+                queue_notice = st.empty()
+                file_bytes = None
+                try:
                     file_bytes = uploaded_file.getvalue()
-                    executor = get_analysis_executor()
-                    future = executor.submit(analyze_mark_sheet, file_bytes, MAX_Q, NUM_OPTS)
-                    test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result()
-                    del file_bytes
+                    q_mgr = get_analysis_queue_manager()
+                    future, queue_pos = q_mgr.submit(analyze_mark_sheet, file_bytes, MAX_Q, NUM_OPTS)
+                    if queue_pos > MAX_CONCURRENT_ANALYSIS:
+                        queue_notice.info(f"⏳ アクセス集中につき順番に読み取り中です（現在の順番: {queue_pos} 番目・そのままお待ちください）...")
+                    with st.spinner("マークを自動読み取り中...（画面を閉じずにお待ちください）"):
+                        test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result(timeout=MAX_QUEUE_WAIT_SEC + 5.0)
 
+                    queue_notice.empty()
                     st.session_state.manual_entry_mode = False
                     st.session_state.recognized_test_id = test_id
                     st.session_state.recognized_exam_id = exam_id
@@ -1591,6 +1712,14 @@ if mode == "生徒用":
                     st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
                     st.session_state.step = 2
                     st.rerun()
+                except Exception as q_err:
+                    queue_notice.empty()
+                    st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+                    st.error(f"⚠️ 読み取りが混み合っているかエラーが発生しました（{q_err}）。もう一度撮影するか、下の「手動で自分の解答を入力する」をご利用ください。")
+                finally:
+                    if file_bytes is not None:
+                        del file_bytes
+                    gc.collect()
 
             st.markdown("---")
             st.caption("📷 画像がうまく認識されない場合や、カメラを使えない場合はこちらから直接入力できます。")
@@ -2060,7 +2189,7 @@ if mode == "生徒用":
                     ])
                     st.dataframe(rate_df, hide_index=True, height=280)
 
-            df_all = safe_read_csv(DATA_FILE)
+            df_all = safe_read_csv_cached()
             question_acc = {}
             submitter_count = 0
             if not df_all.empty and 'TEST ID' in df_all.columns:
@@ -2134,7 +2263,7 @@ if mode == "生徒用":
 
     with tab_student_2:
         st.subheader("📊 テスト別 統計・正答率の確認")
-        df_all = safe_read_csv(DATA_FILE)
+        df_all = safe_read_csv_cached()
         unique_test_ids = get_clean_unique_test_ids(df_all)
         
         if unique_test_ids:
@@ -2411,6 +2540,7 @@ elif mode == "教員用":
             if st.button(f"🗑️ チェックした {num_selected} 件のデータを削除する", type="primary"):
                 uids_to_remove = df_display.loc[selected_rows_mask, '_record_uid'].tolist()
                 delete_rows_from_csv(uids_to_remove)
+                clear_results_read_cache()
                 st.success(f"{num_selected} 件のデータを削除しました。")
                 st.rerun()
     else:
@@ -2488,6 +2618,7 @@ elif mode == "管理者用":
                     key=f"btn_del_all_{del_target_tid}"
                 ):
                     del_cnt = delete_all_results_by_test_id(del_target_tid)
+                    clear_results_read_cache()
                     st.success(f"✅ TEST ID [{del_target_tid}] の生徒採点結果（{del_cnt} 件）をすべて削除しました。")
                     st.rerun()
             else:
@@ -2515,6 +2646,7 @@ elif mode == "管理者用":
             can_reset_all = (reset_word.strip() == "RESET") and reset_chk
             if st.button("🗑️ 新年度用に全テスト設定・全生徒成績を一括削除する", type="primary", disabled=not can_reset_all):
                 reset_all_academic_year_data()
+                clear_results_read_cache()
                 st.success("✅ すべてのテスト設定と生徒成績データを一括削除しました。新年度の設定を登録できます。")
                 st.rerun()
 
