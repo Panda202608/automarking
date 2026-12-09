@@ -1689,17 +1689,17 @@ if mode == "生徒用":
 
     tab_student_1, tab_student_2 = st.tabs(["📷 マークシートの撮影・採点", "📊 テスト統計・正答率の確認"])
 
-with tab_student_1:
+    with tab_student_1:
         if st.session_state.step == 1:
             st.subheader("STEP 1: マークシートの撮影・選択")
             st.info("📱 下の枠をタップして「撮影」を選ぶと、カメラが起動し**撮影完了と同時に自動で解析画面へ進みます**。")
-
+            
             uploaded_file = st.file_uploader(
                 "撮影するか、マークシート画像を選択してください",
                 type=["jpg", "jpeg", "png"],
                 key=f"sheet_uploader_{st.session_state.uploader_nonce}"
             )
-
+            
             if uploaded_file is not None:
                 with st.spinner("AIがマークシートを自動読み取り中...（そのままお待ちください）"):
                     file_bytes = uploaded_file.getvalue()
@@ -1707,7 +1707,7 @@ with tab_student_1:
                     executor = get_analysis_executor()
                     future = executor.submit(analyze_student_mark_sheet_ai, file_bytes, active_student_api_key, MAX_Q, NUM_OPTS)
                     test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result()
-                    del file_bytes
+                    del file_bytes         
 
                 st.session_state.manual_entry_mode = False
                 st.session_state.recognized_test_id = test_id
@@ -1734,7 +1734,6 @@ with tab_student_1:
                 st.rerun()
 
         elif st.session_state.step == 2:
-
             is_manual = st.session_state.get("manual_entry_mode", False)
             st.subheader("STEP 2: 解答の入力・確認・修正" if is_manual else "STEP 2: 読み取り結果の確認・修正")
             
@@ -1748,9 +1747,6 @@ with tab_student_1:
                     st.rerun()
 
             manual_input_style = "🔘 ラジオボタン（タップで選択）"
-            if is_manual:
-
-manual_input_style = "🔘 ラジオボタン（タップで選択）"
             if is_manual:
                 manual_input_style = st.radio(
                     "入力方法の切り替え",
@@ -1784,9 +1780,8 @@ manual_input_style = "🔘 ラジオボタン（タップで選択）"
                     elif st.session_state.img_exam is not None:
                         st.caption("【撮影したマークシート画像（見比べ用）】")
                         st.image(st.session_state.img_exam, width=450)
-
+            
             raw_tid_state = st.session_state.get("recognized_test_id", "")
-              
             raw_sid_state = st.session_state.get("recognized_exam_id", "")
             raw_test_id = raw_tid_state.zfill(2) if raw_tid_state else ""
             raw_student_id = raw_sid_state.zfill(4) if raw_sid_state else ""
