@@ -1700,14 +1700,14 @@ if mode == "生徒用":
                 key=f"sheet_uploader_{st.session_state.uploader_nonce}"
             )
             
-if uploaded_file is not None:
-                with st.spinner("AIがマークシートを自動読み取り中...（そのままお待ちください）"):
-                    file_bytes = uploaded_file.getvalue()
-                    active_student_api_key = saved_gemini_key or os.environ.get("GEMINI_API_KEY", "")
-                    executor = get_analysis_executor()
-                    future = executor.submit(analyze_student_mark_sheet_ai, file_bytes, active_student_api_key, MAX_Q, NUM_OPTS)
-                    test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result()
-                    del file_bytes         
+    if uploaded_file is not None:
+                    with st.spinner("AIがマークシートを自動読み取り中...（そのままお待ちください）"):
+                        file_bytes = uploaded_file.getvalue()
+                        active_student_api_key = saved_gemini_key or os.environ.get("GEMINI_API_KEY", "")
+                        executor = get_analysis_executor()
+                        future = executor.submit(analyze_student_mark_sheet_ai, file_bytes, active_student_api_key, MAX_Q, NUM_OPTS)
+                        test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result()
+                        del file_bytes         
 
                     st.session_state.manual_entry_mode = False
                     st.session_state.recognized_test_id = test_id
@@ -1759,27 +1759,27 @@ if uploaded_file is not None:
                 else:
                     st.info(f"✍️ **エクセル形式 直接入力モード**：下の「TEST ID」と「STUDENT ID」を入力し、表の「解答」欄に各問の解答番号（`0`〜`{NUM_OPTS}`）を連続入力してください。全角数字も自動的に半角に変換されます（空欄は未解答になります）。")
 
-else:
-                with st.expander("🔍 読み取り画像とAI解析結果の確認", expanded=True):
-                    for l in st.session_state.get("logs", []):
-                        st.info(l)
-                    if st.session_state.img_q1 is not None or st.session_state.img_q2 is not None:
-                        c1, c2, c3 = st.columns([1, 1.5, 1.5])
-                        with c1:
-                            st.caption("【TEST ID & STUDENT ID】")
-                            if st.session_state.img_exam is not None:
-                                st.image(st.session_state.img_exam, use_container_width=True)
-                        with c2:
-                            st.caption("【問 1 〜 25】")
-                            if st.session_state.img_q1 is not None:
-                                st.image(st.session_state.img_q1, use_container_width=True)
-                        with c3:
-                            st.caption("【問 26 〜 50】")
-                            if st.session_state.img_q2 is not None:
-                                st.image(st.session_state.img_q2, use_container_width=True)
-                    elif st.session_state.img_exam is not None:
-                        st.caption("【撮影したマークシート画像（見比べ用）】")
-                        st.image(st.session_state.img_exam, width=450)
+    else:
+                    with st.expander("🔍 読み取り画像とAI解析結果の確認", expanded=True):
+                        for l in st.session_state.get("logs", []):
+                            st.info(l)
+                        if st.session_state.img_q1 is not None or st.session_state.img_q2 is not None:
+                            c1, c2, c3 = st.columns([1, 1.5, 1.5])
+                            with c1:
+                                st.caption("【TEST ID & STUDENT ID】")
+                                if st.session_state.img_exam is not None:
+                                    st.image(st.session_state.img_exam, use_container_width=True)
+                            with c2:
+                                st.caption("【問 1 〜 25】")
+                                if st.session_state.img_q1 is not None:
+                                    st.image(st.session_state.img_q1, use_container_width=True)
+                            with c3:
+                                st.caption("【問 26 〜 50】")
+                                if st.session_state.img_q2 is not None:
+                                    st.image(st.session_state.img_q2, use_container_width=True)
+                        elif st.session_state.img_exam is not None:
+                            st.caption("【撮影したマークシート画像（見比べ用）】")
+                            st.image(st.session_state.img_exam, width=450)
             
             raw_tid_state = st.session_state.get("recognized_test_id", "")
             raw_sid_state = st.session_state.get("recognized_exam_id", "")
