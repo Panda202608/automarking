@@ -1689,51 +1689,52 @@ if mode == "生徒用":
 
     tab_student_1, tab_student_2 = st.tabs(["📷 マークシートの撮影・採点", "📊 テスト統計・正答率の確認"])
 
-    with tab_student_1:
+with tab_student_1:
         if st.session_state.step == 1:
             st.subheader("STEP 1: マークシートの撮影・選択")
             st.info("📱 下の枠をタップして「撮影」を選ぶと、カメラが起動し**撮影完了と同時に自動で解析画面へ進みます**。")
-            
+
             uploaded_file = st.file_uploader(
                 "撮影するか、マークシート画像を選択してください",
                 type=["jpg", "jpeg", "png"],
                 key=f"sheet_uploader_{st.session_state.uploader_nonce}"
             )
-            
-    if uploaded_file is not None:
-                    with st.spinner("AIがマークシートを自動読み取り中...（そのままお待ちください）"):
-                        file_bytes = uploaded_file.getvalue()
-                        active_student_api_key = saved_gemini_key or os.environ.get("GEMINI_API_KEY", "")
-                        executor = get_analysis_executor()
-                        future = executor.submit(analyze_student_mark_sheet_ai, file_bytes, active_student_api_key, MAX_Q, NUM_OPTS)
-                        test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result()
-                        del file_bytes         
 
-                    st.session_state.manual_entry_mode = False
-                    st.session_state.recognized_test_id = test_id
-                    st.session_state.recognized_exam_id = exam_id
-                    st.session_state.recognized_answers = answers
-                    st.session_state.img_exam = img_exam
-                    st.session_state.img_q1 = img_q1
-                    st.session_state.img_q2 = img_q2
-                    st.session_state.logs = logs
-                    st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
-                    st.session_state.step = 2
-                    st.rerun()
+            if uploaded_file is not None:
+                with st.spinner("AIがマークシートを自動読み取り中...（そのままお待ちください）"):
+                    file_bytes = uploaded_file.getvalue()
+                    active_student_api_key = saved_gemini_key or os.environ.get("GEMINI_API_KEY", "")
+                    executor = get_analysis_executor()
+                    future = executor.submit(analyze_student_mark_sheet_ai, file_bytes, active_student_api_key, MAX_Q, NUM_OPTS)
+                    test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result()
+                    del file_bytes
 
-        st.markdown("---")
-        st.caption("📷 画像がうまく認識されない場合や、カメラを使えない場合はこちらから直接入力できます。")
-        if st.button("✍️ 手動で自分の解答を入力する ▶", use_container_width=True):
-            clear_image_session_cache()
-            st.session_state.manual_entry_mode = True
-            st.session_state.recognized_test_id = ""
-            st.session_state.recognized_exam_id = ""
-            st.session_state.recognized_answers = {f'Q{i}': "未マーク/無効" for i in range(1, MAX_Q + 1)}
-            st.session_state.logs = []
-            st.session_state.step = 2
-            st.rerun()
+                st.session_state.manual_entry_mode = False
+                st.session_state.recognized_test_id = test_id
+                st.session_state.recognized_exam_id = exam_id
+                st.session_state.recognized_answers = answers
+                st.session_state.img_exam = img_exam
+                st.session_state.img_q1 = img_q1
+                st.session_state.img_q2 = img_q2
+                st.session_state.logs = logs
+                st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+                st.session_state.step = 2
+                st.rerun()
+
+            st.markdown("---")
+            st.caption("📷 画像がうまく認識されない場合や、カメラを使えない場合はこちらから直接入力できます。")
+            if st.button("✍️ 手動で自分の解答を入力する ▶", use_container_width=True):
+                clear_image_session_cache()
+                st.session_state.manual_entry_mode = True
+                st.session_state.recognized_test_id = ""
+                st.session_state.recognized_exam_id = ""
+                st.session_state.recognized_answers = {f'Q{i}': "未マーク/無効" for i in range(1, MAX_Q + 1)}
+                st.session_state.logs = []
+                st.session_state.step = 2
+                st.rerun()
 
         elif st.session_state.step == 2:
+
             is_manual = st.session_state.get("manual_entry_mode", False)
             st.subheader("STEP 2: 解答の入力・確認・修正" if is_manual else "STEP 2: 読み取り結果の確認・修正")
             
@@ -1748,6 +1749,9 @@ if mode == "生徒用":
 
             manual_input_style = "🔘 ラジオボタン（タップで選択）"
             if is_manual:
+
+manual_input_style = "🔘 ラジオボタン（タップで選択）"
+            if is_manual:
                 manual_input_style = st.radio(
                     "入力方法の切り替え",
                     ["🔘 ラジオボタン（タップで選択）", "⌨️ 数字を直接入力（全角も自動変換）"],
@@ -1759,29 +1763,30 @@ if mode == "生徒用":
                 else:
                     st.info(f"✍️ **エクセル形式 直接入力モード**：下の「TEST ID」と「STUDENT ID」を入力し、表の「解答」欄に各問の解答番号（`0`〜`{NUM_OPTS}`）を連続入力してください。全角数字も自動的に半角に変換されます（空欄は未解答になります）。")
 
-    else:
-                    with st.expander("🔍 読み取り画像とAI解析結果の確認", expanded=True):
-                        for l in st.session_state.get("logs", []):
-                            st.info(l)
-                        if st.session_state.img_q1 is not None or st.session_state.img_q2 is not None:
-                            c1, c2, c3 = st.columns([1, 1.5, 1.5])
-                            with c1:
-                                st.caption("【TEST ID & STUDENT ID】")
-                                if st.session_state.img_exam is not None:
-                                    st.image(st.session_state.img_exam, use_container_width=True)
-                            with c2:
-                                st.caption("【問 1 〜 25】")
-                                if st.session_state.img_q1 is not None:
-                                    st.image(st.session_state.img_q1, use_container_width=True)
-                            with c3:
-                                st.caption("【問 26 〜 50】")
-                                if st.session_state.img_q2 is not None:
-                                    st.image(st.session_state.img_q2, use_container_width=True)
-                        elif st.session_state.img_exam is not None:
-                            st.caption("【撮影したマークシート画像（見比べ用）】")
-                            st.image(st.session_state.img_exam, width=450)
-            
+            else:
+                with st.expander("🔍 読み取り画像とAI解析結果の確認", expanded=True):
+                    for l in st.session_state.get("logs", []):
+                        st.info(l)
+                    if st.session_state.img_q1 is not None or st.session_state.img_q2 is not None:
+                        c1, c2, c3 = st.columns([1, 1.5, 1.5])
+                        with c1:
+                            st.caption("【TEST ID & STUDENT ID】")
+                            if st.session_state.img_exam is not None:
+                                st.image(st.session_state.img_exam, use_container_width=True)
+                        with c2:
+                            st.caption("【問 1 〜 25】")
+                            if st.session_state.img_q1 is not None:
+                                st.image(st.session_state.img_q1, use_container_width=True)
+                        with c3:
+                            st.caption("【問 26 〜 50】")
+                            if st.session_state.img_q2 is not None:
+                                st.image(st.session_state.img_q2, use_container_width=True)
+                    elif st.session_state.img_exam is not None:
+                        st.caption("【撮影したマークシート画像（見比べ用）】")
+                        st.image(st.session_state.img_exam, width=450)
+
             raw_tid_state = st.session_state.get("recognized_test_id", "")
+              
             raw_sid_state = st.session_state.get("recognized_exam_id", "")
             raw_test_id = raw_tid_state.zfill(2) if raw_tid_state else ""
             raw_student_id = raw_sid_state.zfill(4) if raw_sid_state else ""
