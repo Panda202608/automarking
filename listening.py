@@ -1721,17 +1721,17 @@ if mode == "生徒用":
                     st.session_state.step = 2
                     st.rerun()
 
-            st.markdown("---")
-            st.caption("📷 画像がうまく認識されない場合や、カメラを使えない場合はこちらから直接入力できます。")
-            if st.button("✍️ 手動で自分の解答を入力する ▶", use_container_width=True):
-                clear_image_session_cache()
-                st.session_state.manual_entry_mode = True
-                st.session_state.recognized_test_id = ""
-                st.session_state.recognized_exam_id = ""
-                st.session_state.recognized_answers = {f'Q{i}': "未マーク/無効" for i in range(1, MAX_Q + 1)}
-                st.session_state.logs = []
-                st.session_state.step = 2
-                st.rerun()
+        st.markdown("---")
+        st.caption("📷 画像がうまく認識されない場合や、カメラを使えない場合はこちらから直接入力できます。")
+        if st.button("✍️ 手動で自分の解答を入力する ▶", use_container_width=True):
+            clear_image_session_cache()
+            st.session_state.manual_entry_mode = True
+            st.session_state.recognized_test_id = ""
+            st.session_state.recognized_exam_id = ""
+            st.session_state.recognized_answers = {f'Q{i}': "未マーク/無効" for i in range(1, MAX_Q + 1)}
+            st.session_state.logs = []
+            st.session_state.step = 2
+            st.rerun()
 
         elif st.session_state.step == 2:
             is_manual = st.session_state.get("manual_entry_mode", False)
