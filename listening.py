@@ -228,7 +228,7 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     }} catch (e) {{}}
                 }}
 
-                // ページ初期ロード時に既に確立済みのWebSocketもsend/addEventListener経由で捕捉する
+                // ページ初期ロード時に既に確立済みのWebSocketもsend経由で捕捉する
                 const origWsSend = OrigWebSocket.prototype.send;
                 OrigWebSocket.prototype.send = function(data) {{
                     if (isBlocked()) {{
@@ -238,20 +238,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     trackSocket(this);
                     return origWsSend.apply(this, arguments);
                 }};
-
-                const origAddEventListener = targetWin.EventTarget && targetWin.EventTarget.prototype.addEventListener;
-                if (origAddEventListener) {{
-                    targetWin.EventTarget.prototype.addEventListener = function(type, listener, options) {{
-                        if (this instanceof OrigWebSocket) {{
-                            if (isBlocked()) {{
-                                try {{ this.close(1000, "Session timed out"); }} catch (e) {{}}
-                                return;
-                            }}
-                            trackSocket(this);
-                        }}
-                        return origAddEventListener.apply(this, arguments);
-                    }};
-                }}
 
                 targetWin.WebSocket = function(url, protocols) {{
                     if (isBlocked()) {{
@@ -1490,7 +1476,7 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                 recognized_test_id = "".join(parsed_digits[:2])
                 recognized_exam_id = "".join(parsed_digits[2:])
                 logs.append(f"IDブロック読み取り完了 -> テストID: {recognized_test_id} / STUDENT ID: {recognized_exam_id}")
-                img_exam_bytes = encode_debug_jpeg(color_exam, max_dim=800, quality=75)
+                img_exam_bytes = encode_debug_jpeg(color_exam, max_dim=500, quality=60)
                 del bin_exam, color_exam
 
                 def parse_q_range(bin_img, color_img, start_q_idx):
@@ -1540,7 +1526,7 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                                 cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 255, 0), -1)
 
                         recognized_answers[q_key] = best_opt
-                    return encode_debug_jpeg(color_img, max_dim=850, quality=75)
+                    return encode_debug_jpeg(color_img, max_dim=550, quality=60)
 
                 img_q1_bytes = parse_q_range(bin_q1, color_q1, 1)
                 del bin_q1, color_q1
@@ -1795,7 +1781,7 @@ if mode == "生徒用":
                 else:
                     st.info(f"✍️ **エクセル形式 直接入力モード**：下の「TEST ID」と「STUDENT ID」を入力し、表の「解答」欄に各問の解答番号（`0`〜`{NUM_OPTS}`）を連続入力してください。全角数字も自動的に半角に変換されます（空欄は未解答になります）。")
             else:
-                with st.expander("🔍 デバッグ画像（検出範囲と読み取り位置）", expanded=True):
+                with st.expander("🔍 デバッグ画像（タップして検出範囲と読み取り位置を確認）", expanded=False):
                     for l in st.session_state.get("logs", []): st.info(l)
                     c1, c2, c3 = st.columns([1, 1.5, 1.5])
                     with c1:
@@ -1880,9 +1866,10 @@ if mode == "生徒用":
             form_key_student = f"student_ans_form_{norm_tid}_{current_test_max_q}_{is_manual}_{manual_input_style}"
             with st.form(key=form_key_student):
                 radio_picked_map = {}
-                select_picked_map = {}
                 edited_left_df = None
                 edited_right_df = None
+                ocr_edited_left_df = None
+                ocr_edited_right_df = None
 
                 if is_manual and ("ラジオボタン" in manual_input_style):
                     def render_student_radio_row(q_num):
@@ -1968,30 +1955,62 @@ if mode == "生徒用":
                                 key=f"manual_excel_right_{norm_tid}_{current_test_max_q}",
                             )
                 else:
-                    def render_ocr_select_row(q_num):
-                        q_key = f'Q{q_num}'
-                        q_c1, q_c2 = st.columns([1, 2])
-                        q_c1.write(f"**問 {q_num}**")
+                    st.caption(f"💡 読み取られた番号を確認し、修正したい問題だけ「解答」欄をタップして数字（`0`〜`{NUM_OPTS}`）を書き換えてください（空欄は未解答になります）。")
+                    ocr_left_rows = []
+                    for i in range(1, min(26, current_test_max_q + 1)):
+                        q_key = f'Q{i}'
                         curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                        idx = options.index(curr) if curr in options else len(options) - 2
-                        select_picked_map[q_key] = q_c2.selectbox(
-                            f"問{q_num}",
-                            options=options,
-                            index=idx,
-                            key=f"sel_{q_key}",
-                            label_visibility="collapsed"
-                        )
+                        init_txt = "" if curr == "未マーク/無効" else str(curr)
+                        ocr_left_rows.append({"問題": f"問 {i}", "解答": init_txt})
+
+                    ocr_right_rows = []
+                    if current_test_max_q >= 26:
+                        for i in range(26, current_test_max_q + 1):
+                            q_key = f'Q{i}'
+                            curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
+                            init_txt = "" if curr == "未マーク/無効" else str(curr)
+                            ocr_right_rows.append({"問題": f"問 {i}", "解答": init_txt})
 
                     col_left, col_right = st.columns(2)
                     with col_left:
                         st.markdown("##### ◀ 解答欄 (問1 〜 問25)")
-                        for i in range(1, min(26, current_test_max_q + 1)):
-                            render_ocr_select_row(i)
+                        ocr_edited_left_df = st.data_editor(
+                            pd.DataFrame(ocr_left_rows),
+                            use_container_width=True,
+                            hide_index=True,
+                            num_rows="fixed",
+                            height=min(920, 38 + len(ocr_left_rows) * 35),
+                            disabled=["問題"],
+                            column_config={
+                                "問題": st.column_config.TextColumn("問題", width="small"),
+                                "解答": st.column_config.TextColumn(
+                                    f"解答 (0〜{NUM_OPTS})",
+                                    max_chars=6,
+                                    width="medium",
+                                ),
+                            },
+                            key=f"ocr_excel_left_{norm_tid}_{current_test_max_q}",
+                        )
                     with col_right:
                         if current_test_max_q >= 26:
                             st.markdown(f"##### ▶ 解答欄 (問26 〜 問{current_test_max_q})")
-                            for i in range(26, current_test_max_q + 1):
-                                render_ocr_select_row(i)
+                            ocr_edited_right_df = st.data_editor(
+                                pd.DataFrame(ocr_right_rows),
+                                use_container_width=True,
+                                hide_index=True,
+                                num_rows="fixed",
+                                height=min(920, 38 + len(ocr_right_rows) * 35),
+                                disabled=["問題"],
+                                column_config={
+                                    "問題": st.column_config.TextColumn("問題", width="small"),
+                                    "解答": st.column_config.TextColumn(
+                                        f"解答 (0〜{NUM_OPTS})",
+                                        max_chars=6,
+                                        width="medium",
+                                    ),
+                                },
+                                key=f"ocr_excel_right_{norm_tid}_{current_test_max_q}",
+                            )
 
                 st.markdown("---")
                 submitted_student = st.form_submit_button(
@@ -2039,9 +2058,27 @@ if mode == "生徒用":
                             st.session_state.recognized_answers[q_key] = norm_val
                             st.session_state[f"manual_radio_{q_key}"] = int(norm_val) if (isinstance(norm_val, int) and norm_val in radio_options) else "未"
                 else:
-                    for q_num in range(1, current_test_max_q + 1):
+                    all_ocr_rows = []
+                    if ocr_edited_left_df is not None:
+                        all_ocr_rows.extend(ocr_edited_left_df.to_dict(orient="records"))
+                    if ocr_edited_right_df is not None:
+                        all_ocr_rows.extend(ocr_edited_right_df.to_dict(orient="records"))
+
+                    for idx_r, row_item in enumerate(all_ocr_rows):
+                        q_num = idx_r + 1
                         q_key = f'Q{q_num}'
-                        final_answers[q_key] = select_picked_map.get(q_key, "未マーク/無効")
+                        raw_in = "" if pd.isna(row_item.get("解答")) else str(row_item.get("解答", ""))
+                        s_clean = to_halfwidth_str(raw_in)
+                        if s_clean in ("未マーク/無効", "重複マーク"):
+                            final_answers[q_key] = s_clean
+                            st.session_state.recognized_answers[q_key] = s_clean
+                        else:
+                            norm_val, is_err = normalize_manual_answer(raw_in, NUM_OPTS)
+                            final_answers[q_key] = norm_val
+                            if is_err:
+                                invalid_manual_qs.append(f"問{q_num}（「{raw_in}」）")
+                            else:
+                                st.session_state.recognized_answers[q_key] = norm_val
 
                 if invalid_manual_qs:
                     st.error(
