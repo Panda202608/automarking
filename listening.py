@@ -89,7 +89,7 @@ st.set_page_config(page_title="共通テスト採点・集計システム", layo
 # ---------------------------------------------------------
 @st.cache_resource
 def get_analysis_executor():
-    return ThreadPoolExecutor(max_workers=12)
+    return ThreadPoolExecutor(max_workers=4)
 
 # ---------------------------------------------------------
 # 自動切断設定：
@@ -1511,140 +1511,12 @@ def analyze_master_answer_sheet_ai(image_file, api_key, max_q_limit=50, rotate_d
         return {"answers": clean_answers}, f"✨ AIによる正答の自動抽出が完了しました（{len(clean_answers)}問分）！下の正答欄を確認し、最後に「一括保存」を押してください。"
 
     except Exception as e:
-            err_str = str(e)
-            if "429" in err_str or "Quota exceeded" in err_str:
-                return None, "⏳ APIのリクエスト上限に達しました。少し待ってからもう一度お試しください。"
-            return None, f"Gemini APIによる解析エラー: {e}"
-
-# ---------------------------------------------------------
-# 生徒用マークシート AI自動読み取り関数（120人同時・自動再試行対応）
-# ---------------------------------------------------------
-def analyze_student_mark_sheet_ai(image_source, api_key, max_q=50, num_opts=9):
-    if not HAS_GENAI or not api_key:
-        return analyze_mark_sheet(image_source, max_q=max_q, num_opts=num_opts)
-
-    logs = []
-    try:
-        if isinstance(image_source, (bytes, bytearray)):
-            pil_img = Image.open(io.BytesIO(image_source))
-        else:
-            pil_img = Image.open(image_source)
-
-        pil_img = ImageOps.exif_transpose(pil_img)
-        if pil_img.mode != "RGB":
-            pil_img = pil_img.convert("RGB")
-
-        # 確認画面用の軽量プレビュー画像を生成
-        preview_buf = io.BytesIO()
-        preview_copy = pil_img.copy()
-        preview_copy.thumbnail((800, 800), Image.Resampling.LANCZOS)
-        preview_copy.save(preview_buf, format="JPEG", quality=75)
-        img_preview_bytes = preview_buf.getvalue()
-        preview_copy.close()
-
-        # AI解析用に画像を軽量リサイズ（高速化＆メモリ節約）
-        pil_img.thumbnail((1400, 1400), Image.Resampling.LANCZOS)
-
-        genai.configure(api_key=api_key)
-        model = genai.GenerativeModel(
-            'gemini-3.8-flash',
-            generation_config={
-                "temperature": 0.0,
-                "max_output_tokens": 4096,
-                "response_mime_type": "application/json"
-            }
-        )
-
-        prompt = f"""
-        添付されたマークシート答案の写真を精密に解析し、左側のID欄（TEST ID と STUDENT ID）および Q1 から Q{max_q} までのマーク結果をJSON形式で出力してください。
-        写真が斜め・横向き・上下逆で撮影されている場合でも、シート全体の向きを正しく補正して読み取ってください。
-
-        【読み取りルール】
-        1. **左側のIDマーク欄（縦に0〜9が並ぶ6列の数字マーク欄）**:
-           - 左の2列が「TEST ID」（2桁の半角数字文字列、例: "01"）です。黒く塗られた数字を読み取ってください。未マークの桁は "0" としてください。
-           - 右の4列が「STUDENT ID」（4桁の半角数字文字列、例: "3101"）です。黒く塗られた数字を読み取ってください。未マークの桁は "0" としてください。
-        2. **設問の解答マーク欄（Q1 〜 Q{max_q}、選択肢 0〜{num_opts} または 1〜{num_opts}）**:
-           - 各設問で**黒く塗りつぶされている番号**を整数（例: 1, 2, 3...）で出力してください。
-           - どの番号も塗られていない（空欄・薄い汚れのみ）設問は文字列 `"未マーク/無効"` としてください。
-           - 2つ以上の番号が黒く塗られている設問は文字列 `"重複マーク"` としてください。
-           - Q1 から Q{max_q} まで途中で省略せずすべて出力してください。
-
-        出力するJSONスキーマ:
-        {{
-          "test_id": "01",
-          "student_id": "3101",
-          "answers": {{
-            "Q1": 1,
-            "Q2": "未マーク/無効",
-            "Q3": "重複マーク"
-          }}
-        }}
-        """
-
-        text_resp = ""
-        last_err = None
-        for attempt in range(3):
-            try:
-                response = model.generate_content([prompt, pil_img])
-                text_resp = (response.text or "").strip()
-                if text_resp:
-                    break
-            except Exception as api_e:
-                last_err = api_e
-                if attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
-                else:
-                    raise api_e
-
-        pil_img.close()
-
-        if not text_resp:
-            raise ValueError(f"AIからの応答が空でした: {last_err}")
-
-        if "```json" in text_resp:
-            text_resp = text_resp.split("```json")[1].split("```")[0].strip()
-        elif "```" in text_resp:
-            text_resp = text_resp.split("```")[1].split("```")[0].strip()
-
-        start_idx = text_resp.find("{")
-        end_idx = text_resp.rfind("}")
-        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-            text_resp = text_resp[start_idx:end_idx + 1]
-
-        extracted = json.loads(text_resp)
-
-        raw_tid = "".join(ch for ch in str(extracted.get("test_id", "")) if ch.isdigit())
-        recognized_test_id = raw_tid[:2].zfill(2) if raw_tid else "00"
-
-        raw_sid = "".join(ch for ch in str(extracted.get("student_id", "")) if ch.isdigit())
-        recognized_exam_id = raw_sid[:4].zfill(4) if raw_sid else "0000"
-
-        raw_answers = extracted.get("answers", {})
-        recognized_answers = {}
-        for i in range(1, max_q + 1):
-            q_key = f"Q{i}"
-            val = raw_answers.get(q_key, raw_answers.get(str(i), "未マーク/無効"))
-            if isinstance(val, int) and 0 <= val <= num_opts:
-                recognized_answers[q_key] = val
-            else:
-                val_str = str(val).strip()
-                if val_str.isdigit() and 0 <= int(val_str) <= num_opts:
-                    recognized_answers[q_key] = int(val_str)
-                elif "重複" in val_str:
-                    recognized_answers[q_key] = "重複マーク"
-                else:
-                    recognized_answers[q_key] = "未マーク/無効"
-
-        logs.append(f"✨ AI読み取り完了 -> TEST ID: {recognized_test_id} / STUDENT ID: {recognized_exam_id}")
-        gc.collect()
-        return recognized_test_id, recognized_exam_id, recognized_answers, img_preview_bytes, None, None, logs
-
-    except Exception as e:
-        gc.collect()
-        return "00", "0000", {f"Q{i}": "未マーク/無効" for i in range(1, max_q + 1)}, None, None, None, [f"⚠️ AI読み取りエラー: {e}"]
+        err_str = str(e)
+        if "429" in err_str or "Quota exceeded" in err_str:
+            return None, "⏳ APIのリクエスト上限に達しました。少し待ってからもう一度お試しください。"
+        return None, f"Gemini APIによる解析エラー: {e}"
 
 # --- 設定ロード ---
-
 global_config = load_global_config()
 MAX_Q = global_config.get("max_questions", 50)
 NUM_OPTS = global_config.get("num_options", 9)
@@ -1701,25 +1573,24 @@ if mode == "生徒用":
             )
             
             if uploaded_file is not None:
-                with st.spinner("AIがマークシートを自動読み取り中...（そのままお待ちください）"):
+                with st.spinner("マークを自動読み取り中...（そのままお待ちください）"):
                     file_bytes = uploaded_file.getvalue()
-                    active_student_api_key = saved_gemini_key or os.environ.get("GEMINI_API_KEY", "")
                     executor = get_analysis_executor()
-                    future = executor.submit(analyze_student_mark_sheet_ai, file_bytes, active_student_api_key, MAX_Q, NUM_OPTS)
+                    future = executor.submit(analyze_mark_sheet, file_bytes, MAX_Q, NUM_OPTS)
                     test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result()
-                    del file_bytes         
+                    del file_bytes
 
-                st.session_state.manual_entry_mode = False
-                st.session_state.recognized_test_id = test_id
-                st.session_state.recognized_exam_id = exam_id
-                st.session_state.recognized_answers = answers
-                st.session_state.img_exam = img_exam
-                st.session_state.img_q1 = img_q1
-                st.session_state.img_q2 = img_q2
-                st.session_state.logs = logs
-                st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
-                st.session_state.step = 2
-                st.rerun()
+                    st.session_state.manual_entry_mode = False
+                    st.session_state.recognized_test_id = test_id
+                    st.session_state.recognized_exam_id = exam_id
+                    st.session_state.recognized_answers = answers
+                    st.session_state.img_exam = img_exam
+                    st.session_state.img_q1 = img_q1
+                    st.session_state.img_q2 = img_q2
+                    st.session_state.logs = logs
+                    st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+                    st.session_state.step = 2
+                    st.rerun()
 
             st.markdown("---")
             st.caption("📷 画像がうまく認識されない場合や、カメラを使えない場合はこちらから直接入力できます。")
@@ -1758,29 +1629,20 @@ if mode == "生徒用":
                     st.info(f"✍️ **ラジオボタン入力**：下の「TEST ID」と「STUDENT ID」を入力し、各問の番号（`1`〜`{NUM_OPTS}`）をタップして選択してください（未解答は「未」のままにし、全問入力後に一番下の確定ボタンを押します）。")
                 else:
                     st.info(f"✍️ **エクセル形式 直接入力モード**：下の「TEST ID」と「STUDENT ID」を入力し、表の「解答」欄に各問の解答番号（`0`〜`{NUM_OPTS}`）を連続入力してください。全角数字も自動的に半角に変換されます（空欄は未解答になります）。")
-
             else:
-                with st.expander("🔍 読み取り画像とAI解析結果の確認", expanded=True):
-                    for l in st.session_state.get("logs", []):
-                        st.info(l)
-                    if st.session_state.img_q1 is not None or st.session_state.img_q2 is not None:
-                        c1, c2, c3 = st.columns([1, 1.5, 1.5])
-                        with c1:
-                            st.caption("【TEST ID & STUDENT ID】")
-                            if st.session_state.img_exam is not None:
-                                st.image(st.session_state.img_exam, use_container_width=True)
-                        with c2:
-                            st.caption("【問 1 〜 25】")
-                            if st.session_state.img_q1 is not None:
-                                st.image(st.session_state.img_q1, use_container_width=True)
-                        with c3:
-                            st.caption("【問 26 〜 50】")
-                            if st.session_state.img_q2 is not None:
-                                st.image(st.session_state.img_q2, use_container_width=True)
-                    elif st.session_state.img_exam is not None:
-                        st.caption("【撮影したマークシート画像（見比べ用）】")
-                        st.image(st.session_state.img_exam, width=450)
-            
+                with st.expander("🔍 デバッグ画像（検出範囲と読み取り位置）", expanded=True):
+                    for l in st.session_state.get("logs", []): st.info(l)
+                    c1, c2, c3 = st.columns([1, 1.5, 1.5])
+                    with c1:
+                        st.caption("【TEST ID & STUDENT ID】")
+                        if st.session_state.img_exam is not None: st.image(st.session_state.img_exam, use_container_width=True)
+                    with c2:
+                        st.caption("【問 1 〜 25】")
+                        if st.session_state.img_q1 is not None: st.image(st.session_state.img_q1, use_container_width=True)
+                    with c3:
+                        st.caption("【問 26 〜 50】")
+                        if st.session_state.img_q2 is not None: st.image(st.session_state.img_q2, use_container_width=True)
+
             raw_tid_state = st.session_state.get("recognized_test_id", "")
             raw_sid_state = st.session_state.get("recognized_exam_id", "")
             raw_test_id = raw_tid_state.zfill(2) if raw_tid_state else ""
