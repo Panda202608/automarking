@@ -2503,6 +2503,117 @@ elif mode == "教員用":
         m3.metric("最高点", f"{max_score} 点 / {ref_total_score} 点")
         m4.metric("最低点", f"{int(df_display['合計点'].min())} 点" if not df_display.empty and not pd.isna(df_display['合計点'].min()) else "0 点")
 
+        with st.expander("🧹 誤登録・不要データの検索・削除", expanded=False):
+            st.caption("生徒が別の TEST ID に誤って登録したデータや不要な送信データを、クラス・STUDENT ID・提出日時から探して削除できます。")
+            if not df_display.empty:
+                f_col1, f_col2, f_col3 = st.columns([1.2, 1.3, 1.5])
+                with f_col1:
+                    cls_filter_opt = st.selectbox(
+                        "クラスで絞り込み",
+                        ["全クラス", "31組", "32組", "33組", "34組", "35組", "36組", "その他 (31〜36以外)"],
+                        key=f"cleanup_cls_{selected_test_id}"
+                    )
+                with f_col2:
+                    sid_search_txt = st.text_input(
+                        "STUDENT ID 検索（例: 3215）",
+                        value="",
+                        key=f"cleanup_sid_{selected_test_id}"
+                    ).strip()
+                with f_col3:
+                    cleanup_sort_opt = st.selectbox(
+                        "並べ替え順序",
+                        ["提出日時順（新しい順）", "生徒ID順（昇順）", "低得点順（昇順）", "高得点順（降順）"],
+                        key=f"cleanup_sort_{selected_test_id}"
+                    )
+
+                df_cand = df_display.copy()
+                df_cand['_cls_code'] = df_cand['STUDENT ID'].astype(str).str[:2] if 'STUDENT ID' in df_cand.columns else ""
+
+                if cls_filter_opt != "全クラス":
+                    if cls_filter_opt == "その他 (31〜36以外)":
+                        df_cand = df_cand[~df_cand['_cls_code'].isin(["31", "32", "33", "34", "35", "36"])]
+                    else:
+                        target_c = cls_filter_opt.replace("組", "")
+                        df_cand = df_cand[df_cand['_cls_code'] == target_c]
+
+                if sid_search_txt:
+                    sid_norm_q = to_halfwidth_str(sid_search_txt)
+                    df_cand = df_cand[df_cand['STUDENT ID'].astype(str).str.contains(sid_norm_q, na=False)]
+
+                if cleanup_sort_opt == "提出日時順（新しい順）" and '日時' in df_cand.columns:
+                    df_cand = df_cand.sort_values(by='日時', ascending=False).reset_index(drop=True)
+                elif cleanup_sort_opt == "生徒ID順（昇順）" and 'STUDENT ID' in df_cand.columns:
+                    df_cand = df_cand.sort_values(by=['STUDENT ID', '日時'], ascending=[True, True]).reset_index(drop=True)
+                elif cleanup_sort_opt == "低得点順（昇順）":
+                    df_cand = df_cand.sort_values(by=['合計点', 'STUDENT ID'], ascending=[True, True]).reset_index(drop=True)
+                elif cleanup_sort_opt == "高得点順（降順）":
+                    df_cand = df_cand.sort_values(by=['合計点', 'STUDENT ID'], ascending=[False, True]).reset_index(drop=True)
+
+                if df_cand.empty:
+                    st.info("条件に一致するデータは見つかりませんでした。")
+                else:
+                    st.caption(f"表示件数: **{len(df_cand)} 件**（削除したい行の「削除選択」にチェックを入れて下の削除ボタンを押してください）")
+
+                    sel_all_key = f"cleanup_sel_all_{selected_test_id}"
+                    if sel_all_key not in st.session_state:
+                        st.session_state[sel_all_key] = False
+
+                    cleanup_editor_key = f"cleanup_editor_{selected_test_id}_{cls_filter_opt}_{sid_search_txt}_{cleanup_sort_opt}"
+
+                    b_col1, b_col2, _ = st.columns([1.3, 1.3, 2.4])
+                    with b_col1:
+                        if st.button("☑️ 表示中をすべて選択", key=f"btn_chk_all_{selected_test_id}", use_container_width=True):
+                            st.session_state[sel_all_key] = True
+                            st.session_state.pop(cleanup_editor_key, None)
+                            st.rerun()
+                    with b_col2:
+                        if st.button("⬜ 選択をすべて解除", key=f"btn_unchk_all_{selected_test_id}", use_container_width=True):
+                            st.session_state[sel_all_key] = False
+                            st.session_state.pop(cleanup_editor_key, None)
+                            st.rerun()
+
+                    preview_rows = []
+                    for _, r_cand in df_cand.iterrows():
+                        c_code = str(r_cand.get('_cls_code', ''))
+                        cls_disp = f"{c_code}組" if c_code in ["31", "32", "33", "34", "35", "36"] else "その他"
+                        sample_ans = " / ".join([f"Q{qi}:{r_cand.get(f'Q{qi}', '-')}" for qi in range(1, 6) if f'Q{qi}' in df_cand.columns])
+                        preview_rows.append({
+                            "削除選択": bool(st.session_state[sel_all_key]),
+                            "STUDENT ID": str(r_cand.get("STUDENT ID", "")),
+                            "クラス": cls_disp,
+                            "合計点": int(r_cand["合計点"]) if pd.notna(r_cand["合計点"]) else 0,
+                            "提出日時": str(r_cand.get("日時", "")),
+                            "解答例 (Q1〜Q5)": sample_ans,
+                        })
+
+                    edited_cleanup_df = st.data_editor(
+                        pd.DataFrame(preview_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        disabled=["STUDENT ID", "クラス", "合計点", "提出日時", "解答例 (Q1〜Q5)"],
+                        column_config={
+                            "削除選択": st.column_config.CheckboxColumn("削除選択", width="small"),
+                            "STUDENT ID": st.column_config.TextColumn("STUDENT ID", width="small"),
+                            "クラス": st.column_config.TextColumn("クラス", width="small"),
+                            "合計点": st.column_config.NumberColumn("合計点", format="%d 点", width="small"),
+                            "提出日時": st.column_config.TextColumn("提出日時", width="medium"),
+                            "解答例 (Q1〜Q5)": st.column_config.TextColumn("解答例 (Q1〜Q5)", width="medium"),
+                        },
+                        key=cleanup_editor_key
+                    )
+
+                    cleanup_mask = edited_cleanup_df["削除選択"] == True
+                    if cleanup_mask.any():
+                        del_n = int(cleanup_mask.sum())
+                        if st.button(f"🗑️ 選択した {del_n} 件の誤登録・不要データを削除する", type="primary", key=f"btn_exec_cleanup_{selected_test_id}"):
+                            uids_cleanup = df_cand.loc[cleanup_mask, "_record_uid"].tolist()
+                            delete_rows_from_csv(uids_cleanup)
+                            clear_results_read_cache()
+                            st.session_state[sel_all_key] = False
+                            st.session_state.pop(cleanup_editor_key, None)
+                            st.success(f"✅ {del_n} 件の不要データを削除しました（平均点・正答率に即時反映されます）。")
+                            st.rerun()
+
         st.markdown("---")
         st.subheader("1. クラス別平均点（STUDENT ID 左2桁: 31〜36）")
         if 'STUDENT ID' in df_display.columns and not df_display.empty:
@@ -2534,8 +2645,78 @@ elif mode == "教員用":
 
             st.dataframe(pd.DataFrame(class_rows), use_container_width=True, hide_index=True)
 
+            st.markdown("---")
+            st.subheader("2. クラス別 正答率ワースト5問題")
+            ref_max_q = int(ref_t_cfg.get("max_questions", MAX_Q))
+            ref_ans_key = load_answer_key(selected_test_id, ref_max_q)
+
+            def get_class_worst5(sub_df, max_q, ans_key):
+                if sub_df.empty:
+                    return []
+                q_stats = []
+                for i in range(1, max_q + 1):
+                    q = f'Q{i}'
+                    corr_col = f'{q}_正誤'
+                    if corr_col in sub_df.columns:
+                        acc_val = pd.to_numeric(sub_df[corr_col], errors='coerce').mean() * 100
+                    elif q in sub_df.columns:
+                        c_ans = str(ans_key.get(q, ""))
+                        u_ser = sub_df[q].astype(str).str.strip()
+                        acc_val = (u_ser == c_ans).mean() * 100
+                    else:
+                        continue
+                    if pd.isna(acc_val):
+                        continue
+                    q_stats.append({
+                        '問題': q,
+                        '正解': str(ans_key.get(q, "-")),
+                        '正答率': f"{float(acc_val):.1f}%",
+                        '_acc_num': float(acc_val),
+                        '_q_num': i
+                    })
+                q_stats.sort(key=lambda x: (x['_acc_num'], x['_q_num']))
+                return [
+                    {
+                        '順位': f"{rank_idx + 1}位",
+                        '問題': item['問題'],
+                        '正解': item['正解'],
+                        '正答率': item['正答率']
+                    }
+                    for rank_idx, item in enumerate(q_stats[:5])
+                ]
+
+            display_class_groups = [(f"{c_code}組", df_cls[df_cls['クラスコード'] == c_code]) for c_code in target_classes]
+            if len(other_df) > 0:
+                display_class_groups.append(("その他 (31〜36以外)", other_df))
+
+            for row_start in range(0, len(display_class_groups), 3):
+                cols_w = st.columns(3)
+                for col_offset in range(3):
+                    idx_cls = row_start + col_offset
+                    if idx_cls >= len(display_class_groups):
+                        break
+                    cls_label, sub_cls_df = display_class_groups[idx_cls]
+                    with cols_w[col_offset]:
+                        with st.container(border=True):
+                            st.markdown(f"**🏫 {cls_label}**（提出: {len(sub_cls_df)} 人）")
+                            worst5_rows = get_class_worst5(sub_cls_df, ref_max_q, ref_ans_key)
+                            if worst5_rows:
+                                st.dataframe(
+                                    pd.DataFrame(worst5_rows),
+                                    use_container_width=True,
+                                    hide_index=True,
+                                    column_config={
+                                        "順位": st.column_config.TextColumn("順位", width="small"),
+                                        "問題": st.column_config.TextColumn("問題", width="small"),
+                                        "正解": st.column_config.TextColumn("正解", width="small"),
+                                        "正答率": st.column_config.TextColumn("正答率", width="small"),
+                                    }
+                                )
+                            else:
+                                st.caption("提出データがまだありません。")
+
         st.markdown("---")
-        st.subheader("2. 個人別解答・得点一覧")
+        st.subheader("3. 個人別解答・得点一覧")
 
         sort_option = st.radio(
             "🔄 並べ替え順序を選択：",
@@ -3119,7 +3300,7 @@ elif mode == "管理者用":
 
         current_answers = load_answer_key(target_test_id, t_max_q)
         current_points = load_points_key(target_test_id, t_max_q)
-        options = list(range(0, NUM_OPTS + 1))
+        options = list(range(1, NUM_OPTS + 1))
 
         # 全問入力してから一括保存するフォーム（1問ごとのリロードを防止）
         form_key_admin = f"admin_ans_pts_form_{target_test_id}_{t_max_q}_{admin_ans_input_style}"
@@ -3134,6 +3315,9 @@ elif mode == "管理者用":
                     q_k = f'Q{q_num}'
                     curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
                     idx = options.index(curr_ans_val) if curr_ans_val in options else 0
+                    radio_widget_key = f"ans_radio_{target_test_id}_{q_k}"
+                    if radio_widget_key in st.session_state and st.session_state[radio_widget_key] not in options:
+                        del st.session_state[radio_widget_key]
 
                     q_c1, q_c2, q_c3 = st.columns([0.45, 4.55, 1.0], gap="small")
                     q_c1.markdown(f'<div class="q-label-compact">問{q_num}</div>', unsafe_allow_html=True)
@@ -3142,7 +3326,7 @@ elif mode == "管理者用":
                         options=options,
                         index=idx,
                         horizontal=True,
-                        key=f"ans_radio_{target_test_id}_{q_k}",
+                        key=radio_widget_key,
                         label_visibility="collapsed"
                     )
 
