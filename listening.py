@@ -1214,17 +1214,56 @@ def encode_debug_jpeg(bgr_img, max_dim=850, quality=75):
 
 def order_points(pts):
     pts = np.array(pts, dtype="float32")
-    rect = np.zeros((4, 2), dtype="float32")
+    x_sorted = pts[np.argsort(pts[:, 0])]
+    left_two = x_sorted[:2]
+    right_two = x_sorted[2:]
 
-    s = pts.sum(axis=1)
-    rect[0] = pts[np.argmin(s)]
-    rect[3] = pts[np.argmax(s)]
+    tl, bl = left_two[np.argsort(left_two[:, 1])]
+    tr, br = right_two[np.argsort(right_two[:, 1])]
+    return np.array([tl, tr, bl, br], dtype="float32")
 
-    diff = np.diff(pts, axis=1)
-    rect[1] = pts[np.argmin(diff)]
-    rect[2] = pts[np.argmax(diff)]
 
-    return rect
+def _select_valid_12_grid(candidates, img_w, img_h):
+    """候補点群から上下2列×6個の正規マーカー12個を幾何学条件で抽出する"""
+    if len(candidates) < 12:
+        return None
+
+    pool = sorted(candidates, key=lambda item: item[2], reverse=True)[:36]
+    pts = [(c[0], c[1]) for c in pool]
+
+    pts_y = sorted(pts, key=lambda p: p[1])
+    top_band = [p for p in pts_y if p[1] < img_h * 0.35]
+    bot_band = [p for p in pts_y if p[1] > img_h * 0.65]
+
+    if len(top_band) < 6 or len(bot_band) < 6:
+        return None
+
+    top_med_y = np.median([p[1] for p in top_band])
+    bot_med_y = np.median([p[1] for p in bot_band])
+
+    top_6 = sorted(sorted(top_band, key=lambda p: abs(p[1] - top_med_y))[:6], key=lambda p: p[0])
+    bot_6 = sorted(sorted(bot_band, key=lambda p: abs(p[1] - bot_med_y))[:6], key=lambda p: p[0])
+
+    if max(p[1] for p in top_6) - min(p[1] for p in top_6) > img_h * 0.08:
+        return None
+    if max(p[1] for p in bot_6) - min(p[1] for p in bot_6) > img_h * 0.08:
+        return None
+
+    for idx in range(6):
+        if abs(top_6[idx][0] - bot_6[idx][0]) > img_w * 0.06:
+            return None
+
+    w_exam = top_6[1][0] - top_6[0][0]
+    w_q1 = top_6[3][0] - top_6[2][0]
+    w_q2 = top_6[5][0] - top_6[4][0]
+    if not (w_exam > img_w * 0.08 and w_q1 > w_exam * 1.15 and w_q2 > w_exam * 1.15):
+        return None
+
+    if (top_6[2][0] - top_6[1][0]) < img_w * 0.01 or (top_6[4][0] - top_6[3][0]) < img_w * 0.01:
+        return None
+
+    return top_6 + bot_6
+
 
 def group_12_markers_robust(markers):
     markers_by_y = sorted(markers, key=lambda m: m[1])
@@ -1237,11 +1276,12 @@ def group_12_markers_robust(markers):
 
     return group_exam, group_q1, group_q2
 
+
 def detect_square_markers(gray_img, min_dist=12.5):
     norm_h, norm_w = gray_img.shape
     blurred = cv2.GaussianBlur(gray_img, (5, 5), 0)
 
-    candidates = []
+    best_candidates = []
     for method_idx in range(3):
         if method_idx == 0:
             thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
@@ -1250,7 +1290,7 @@ def detect_square_markers(gray_img, min_dist=12.5):
         else:
             thresh = cv2.threshold(blurred, 90, 255, cv2.THRESH_BINARY_INV)[1]
 
-        contours, _ = cv2.findContours(thresh, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         del thresh
 
         candidates = []
@@ -1260,22 +1300,26 @@ def detect_square_markers(gray_img, min_dist=12.5):
                 continue
             aspect = float(bw) / bh
             area = cv2.contourArea(c)
-            solidity = area / float(bw * bh) if (bw * bh) > 0 else 0
+            rect_area = float(bw * bh)
+            solidity = area / rect_area if rect_area > 0 else 0
 
-            if 0.65 < aspect < 1.5 and (norm_w * 0.005) < bw < (norm_w * 0.05) and solidity > 0.65:
+            if 0.72 < aspect < 1.38 and (norm_w * 0.006) < bw < (norm_w * 0.04) and solidity > 0.78:
                 cx, cy = x + bw / 2.0, y + bh / 2.0
                 if not any(abs(cx - mx) < min_dist and abs(cy - my) < min_dist for mx, my, _ in candidates):
-                    score = solidity - abs(1.0 - aspect) * 0.2
+                    score = solidity - abs(1.0 - aspect) * 0.25
                     candidates.append((cx, cy, score))
 
-        if len(candidates) >= 12:
-            candidates.sort(key=lambda item: item[2], reverse=True)
-            top_12 = [(c[0], c[1]) for c in candidates[:12]]
+        if len(candidates) > len(best_candidates):
+            best_candidates = candidates
+
+        valid_12 = _select_valid_12_grid(candidates, norm_w, norm_h)
+        if valid_12 is not None:
             del blurred
-            return top_12, "マーカー12個検出成功"
+            return valid_12, "マーカー12個検出成功"
 
     del blurred
-    return [(c[0], c[1]) for c in candidates], f"検出数不十分 ({len(candidates)}/12個)"
+    return [(c[0], c[1]) for c in best_candidates[:12]], f"検出数不十分 ({len(best_candidates)}個候補)"
+
 
 def auto_orient_and_get_markers(image):
     small_img = cv2.resize(image, (1500, 1050), interpolation=cv2.INTER_AREA)
@@ -1309,24 +1353,16 @@ def auto_orient_and_get_markers(image):
             scaled_markers = [(mx * 2.0, my * 2.0) for mx, my in markers_small]
             last_markers, last_msg = scaled_markers, msg
 
-            if len(scaled_markers) == 12:
-                try:
-                    g_exam, g_q1, g_q2 = group_12_markers_robust(scaled_markers)
-                    left_width = abs(g_exam[1][0] - g_exam[0][0])
-                    right_width = abs(g_q2[1][0] - g_q2[0][0])
-
-                    if abs(g_exam[0][0] - g_exam[2][0]) < 100 and left_width < right_width:
-                        if rot == 0:
-                            oriented = image
-                        elif rot == 1:
-                            oriented = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
-                        elif rot == 2:
-                            oriented = cv2.rotate(image, cv2.ROTATE_180)
-                        else:
-                            oriented = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
-                        return oriented, scaled_markers, f"向き自動検出完了 (回転:{rot*90}度): {msg}"
-                except Exception:
-                    pass
+            if len(scaled_markers) == 12 and msg == "マーカー12個検出成功":
+                if rot == 0:
+                    oriented = image
+                elif rot == 1:
+                    oriented = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+                elif rot == 2:
+                    oriented = cv2.rotate(image, cv2.ROTATE_180)
+                else:
+                    oriented = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+                return oriented, scaled_markers, f"向き自動検出完了 (回転:{rot*90}度): {msg}"
     finally:
         del small_img
 
