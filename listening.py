@@ -1510,11 +1510,11 @@ def analyze_master_answer_sheet_ai(image_file, api_key, max_q_limit=50, rotate_d
 
         return {"answers": clean_answers}, f"✨ AIによる正答の自動抽出が完了しました（{len(clean_answers)}問分）！下の正答欄を確認し、最後に「一括保存」を押してください。"
 
-except Exception as e:
-        err_str = str(e)
-        if "429" in err_str or "Quota exceeded" in err_str:
-            return None, "⏳ APIのリクエスト上限に達しました。少し待ってからもう一度お試しください。"
-        return None, f"Gemini APIによる解析エラー: {e}"
+    except Exception as e:
+            err_str = str(e)
+            if "429" in err_str or "Quota exceeded" in err_str:
+                return None, "⏳ APIのリクエスト上限に達しました。少し待ってからもう一度お試しください。"
+            return None, f"Gemini APIによる解析エラー: {e}"
 
 # ---------------------------------------------------------
 # 生徒用マークシート AI自動読み取り関数（120人同時・自動再試行対応）
