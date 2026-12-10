@@ -1587,11 +1587,20 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
             warped_g = cv2.warpPerspective(gray, M, (target_w, target_h))
             warped_c = cv2.warpPerspective(oriented_img, M, (target_w, target_h))
 
-            # 照明ムラ・タブレットや手の影を除去してから二値化
-            bg = cv2.GaussianBlur(warped_g, (51, 51), 0)
+            # 1. モルフォロジー演算（クロージング）＋大きめガウシアンブラーでマーク・枠線を除いた背景明るさマップを生成
+            morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
+            bg_closed = cv2.morphologyEx(warped_g, cv2.MORPH_CLOSE, morph_kernel)
+            bg = cv2.GaussianBlur(bg_closed, (71, 71), 0)
+
+            # 2. 背景除算によるシェーディング補正（下半分の影・照明ムラを除去して紙面の白さを均一化）
             norm_g = cv2.divide(warped_g, bg, scale=255)
-            _, bin_out = cv2.threshold(norm_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-            del warped_g, bg, norm_g
+
+            # 3. 大津の二値化閾値に上限キャップ（最大195）を設け、未マークの枠線や印刷数字が黒く潰れるのを防止
+            otsu_thresh, _ = cv2.threshold(norm_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            safe_thresh = min(float(otsu_thresh), 195.0)
+            _, bin_out = cv2.threshold(norm_g, safe_thresh, 255, cv2.THRESH_BINARY_INV)
+
+            del warped_g, bg_closed, bg, norm_g
             return bin_out, warped_c
 
         if len(markers) == 12:
@@ -1665,6 +1674,16 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                     row_h = (qh - 70.0) / 25.0
                     y_offset = 35.0
 
+                    # サンプリング領域（ROI）を枠の内側中心部に絞り込み、座標ズレによる枠線・隣接行の拾い込みを防止
+                    roi_half_w = col_w * 0.13
+                    roi_half_h = row_h * 0.16
+
+                    # 黒画素率（0.0〜1.0）ベースの行内相対判定しきい値
+                    MIN_FILL_RATIO = 0.34        # 34%未満は未マーク
+                    DUP_SECOND_MIN_RATIO = 0.38  # 2位が38%以上の濃さで塗られている場合のみ重複候補とする
+                    DUP_DIFF_MAX = 0.18          # 1位と2位の塗りつぶし率の差が18%未満なら重複疑い
+                    DUP_RELATIVE_RATIO = 0.65    # 2位が1位の65%以上の濃さなら重複疑い
+
                     for i in range(25):
                         q_num = start_q_idx + i
                         if q_num > max_q:
@@ -1672,35 +1691,53 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                         q_key = f'Q{q_num}'
 
                         cy = y_offset + (i + 0.5) * row_h
-                        counts = []
+                        ratios = []
                         boxes = []
 
                         for opt in range(1, num_opts + 1):
                             cx = x_start_offset + (opt - 0.5) * col_w
-                            x1, x2 = int(cx - col_w * 0.15), int(cx + col_w * 0.15)
-                            y1, y2 = int(cy - row_h * 0.2), int(cy + row_h * 0.2)
+                            x1, x2 = int(cx - roi_half_w), int(cx + roi_half_w)
+                            y1, y2 = int(cy - roi_half_h), int(cy + roi_half_h)
 
                             roi = bin_img[y1:y2, x1:x2]
+                            roi_area = max(1, roi.size)
                             cnt = cv2.countNonZero(roi)
-                            counts.append(cnt)
+                            fill_ratio = float(cnt) / float(roi_area)
+
+                            ratios.append(fill_ratio)
                             boxes.append((x1, y1, x2, y2))
                             cv2.rectangle(color_img, (x1, y1), (x2, y2), (200, 200, 200), 1)
 
-                        max_cnt = max(counts) if counts else 0
-                        MIN_PIXELS = 180
+                        max_ratio = max(ratios) if ratios else 0.0
 
-                        if max_cnt < MIN_PIXELS:
+                        if max_ratio < MIN_FILL_RATIO:
                             best_opt = "未マーク/無効"
                         else:
-                            best_idx = counts.index(max_cnt)
-                            sorted_counts = sorted(counts, reverse=True)
+                            best_idx = ratios.index(max_ratio)
+                            sorted_ratios = sorted(ratios, reverse=True)
+                            second_ratio = sorted_ratios[1] if len(sorted_ratios) > 1 else 0.0
 
-                            if len(sorted_counts) > 1 and sorted_counts[1] > MIN_PIXELS and (max_cnt - sorted_counts[1]) < 95:
+                            is_duplicate = (
+                                second_ratio >= DUP_SECOND_MIN_RATIO
+                                and (
+                                    (max_ratio - second_ratio) < DUP_DIFF_MAX
+                                    or second_ratio >= (max_ratio * DUP_RELATIVE_RATIO)
+                                )
+                            )
+
+                            if is_duplicate:
                                 best_opt = "重複マーク"
-                                cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 0, 255), -1)
+                                for idx_opt, r_val in enumerate(ratios):
+                                    if r_val >= DUP_SECOND_MIN_RATIO and (
+                                        (max_ratio - r_val) < DUP_DIFF_MAX
+                                        or r_val >= (max_ratio * DUP_RELATIVE_RATIO)
+                                    ):
+                                        bx1, by1, bx2, by2 = boxes[idx_opt]
+                                        cv2.rectangle(color_img, (bx1, by1), (bx2, by2), (0, 0, 255), -1)
                             else:
                                 best_opt = best_idx + 1
-                                cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 255, 0), -1)
+                                bx1, by1, bx2, by2 = boxes[best_idx]
+                                cv2.rectangle(color_img, (bx1, by1), (bx2, by2), (0, 255, 0), -1)
 
                         recognized_answers[q_key] = best_opt
                     return encode_debug_jpeg(color_img, max_dim=550, quality=60)
