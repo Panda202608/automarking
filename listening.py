@@ -88,8 +88,8 @@ st.set_page_config(page_title="共通テスト採点・集計システム", layo
 # ---------------------------------------------------------
 # 画像解析用バックグラウンド順番待ち・同時実行数制御（40〜120人同時アクセス対策）
 # ---------------------------------------------------------
-MAX_CONCURRENT_ANALYSIS = 2
-MAX_QUEUE_WAIT_SEC = 45.0
+MAX_CONCURRENT_ANALYSIS = 4
+MAX_QUEUE_WAIT_SEC = 60.0
 
 class AnalysisQueueManager:
     def __init__(self, max_concurrent=MAX_CONCURRENT_ANALYSIS):
@@ -470,6 +470,143 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
 
             if (!targetWin._watchdogInterval) {{
                 targetWin._watchdogInterval = targetWin.setInterval(checkTimeouts, 2000);
+            }}
+
+            // 5. Windowsタブレット・スマホからの画像アップロード時にブラウザ側で自動軽量化（リサイズ）する
+            // 保存済みファイルの選択・カメラ撮影のいずれでも <input type="file"> の change を捕捉して実行
+            if (!targetWin._imgResizeHooked) {{
+                targetWin._imgResizeHooked = true;
+                const MAX_EDGE = 2200;
+                const JPEG_QUALITY = 0.85;
+                const SKIP_UNDER_BYTES = 450 * 1024; // 450KB以下かつ規定サイズ以内はそのまま送信
+
+                function showResizeToast(targetInput, origBytes, newBytes) {{
+                    try {{
+                        const container = targetInput.closest('[data-testid="stFileUploader"]') || targetInput.parentElement;
+                        if (!container) return;
+                        let badge = container.querySelector('.client-resize-badge');
+                        if (!badge) {{
+                            badge = targetDoc.createElement('div');
+                            badge.className = 'client-resize-badge';
+                            badge.style.cssText = 'font-size:0.82rem;color:#0369a1;background:#f0f9ff;border:1px solid #bae6fd;border-radius:6px;padding:4px 10px;margin-top:6px;';
+                            container.appendChild(badge);
+                        }}
+                        const origMB = (origBytes / (1024 * 1024)).toFixed(2);
+                        const newKB = Math.round(newBytes / 1024);
+                        badge.textContent = `📉 アップロード高速化のため画像を自動軽量化しました (${{origMB}}MB → ${{newKB}}KB)`;
+                    }} catch (e) {{}}
+                }}
+
+                function resizeImageFile(file) {{
+                    return new Promise((resolve) => {{
+                        if (!file || !file.type || !file.type.startsWith('image/')) {{
+                            resolve(file);
+                            return;
+                        }}
+                        const url = URL.createObjectURL(file);
+                        const img = new Image();
+                        img.onload = function() {{
+                            try {{
+                                let w = img.naturalWidth || img.width;
+                                let h = img.naturalHeight || img.height;
+                                if (!w || !h) {{
+                                    URL.revokeObjectURL(url);
+                                    resolve(file);
+                                    return;
+                                }}
+                                if (file.size <= SKIP_UNDER_BYTES && Math.max(w, h) <= MAX_EDGE) {{
+                                    URL.revokeObjectURL(url);
+                                    resolve(file);
+                                    return;
+                                }}
+                                const scale = Math.min(1.0, MAX_EDGE / Math.max(w, h));
+                                const dstW = Math.max(1, Math.round(w * scale));
+                                const dstH = Math.max(1, Math.round(h * scale));
+
+                                const canvas = targetDoc.createElement('canvas');
+                                canvas.width = dstW;
+                                canvas.height = dstH;
+                                const ctx = canvas.getContext('2d');
+                                ctx.fillStyle = '#ffffff';
+                                ctx.fillRect(0, 0, dstW, dstH);
+                                ctx.drawImage(img, 0, 0, dstW, dstH);
+                                URL.revokeObjectURL(url);
+
+                                canvas.toBlob(function(blob) {{
+                                    if (!blob) {{
+                                        resolve(file);
+                                        return;
+                                    }}
+                                    if (blob.size >= file.size && Math.max(w, h) <= MAX_EDGE) {{
+                                        resolve(file);
+                                        return;
+                                    }}
+                                    const baseName = (file.name || 'sheet.jpg').replace(/\.[^.]+$/, '');
+                                    const resizedFile = new File([blob], baseName + '_opt.jpg', {{
+                                        type: 'image/jpeg',
+                                        lastModified: Date.now()
+                                    }});
+                                    resizedFile._autoResized = true;
+                                    resizedFile._origSize = file.size;
+                                    resolve(resizedFile);
+                                }}, 'image/jpeg', JPEG_QUALITY);
+                            }} catch (err) {{
+                                try {{ URL.revokeObjectURL(url); }} catch (e) {{}}
+                                resolve(file);
+                            }}
+                        }};
+                        img.onerror = function() {{
+                            try {{ URL.revokeObjectURL(url); }} catch (e) {{}}
+                            resolve(file);
+                        }};
+                        img.src = url;
+                    }});
+                }}
+
+                targetDoc.addEventListener('change', async function(e) {{
+                    const input = e.target;
+                    if (!input || input.tagName !== 'INPUT' || input.type !== 'file') return;
+                    if (!input.files || input.files.length === 0) return;
+
+                    const filesArr = Array.from(input.files);
+                    if (filesArr.every(f => f._autoResized)) return;
+                    if (!filesArr.some(f => f.type && f.type.startsWith('image/'))) return;
+
+                    e.stopImmediatePropagation();
+                    e.preventDefault();
+
+                    try {{
+                        const dt = new DataTransfer();
+                        let resizedAny = false;
+                        let totalOrig = 0;
+                        let totalNew = 0;
+
+                        for (const f of filesArr) {{
+                            if (f.type && f.type.startsWith('image/') && !f._autoResized) {{
+                                const rf = await resizeImageFile(f);
+                                rf._autoResized = true;
+                                dt.items.add(rf);
+                                if (rf !== f) {{
+                                    resizedAny = true;
+                                    totalOrig += f.size;
+                                    totalNew += rf.size;
+                                }}
+                            }} else {{
+                                f._autoResized = true;
+                                dt.items.add(f);
+                            }}
+                        }}
+
+                        input.files = dt.files;
+                        if (resizedAny && totalOrig > 0) {{
+                            showResizeToast(input, totalOrig, totalNew);
+                        }}
+                    }} catch (err) {{
+                        filesArr.forEach(f => {{ f._autoResized = true; }});
+                    }}
+
+                    input.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                }}, true);
             }}
         }})();
         </script>
@@ -1210,42 +1347,71 @@ def order_points(pts):
 
 
 def _select_valid_12_grid(candidates, img_w, img_h):
-    """候補点群から上下2列×6個の正規マーカー12個を幾何学条件で抽出する"""
-    if len(candidates) < 12:
+    """候補点群から上下2列×6個の正規マーカー12個を幾何学条件で抽出する（10〜11個検出時の欠損補完対応）"""
+    if len(candidates) < 10:
         return None
 
-    pool = sorted(candidates, key=lambda item: item[2], reverse=True)[:36]
+    pool = sorted(candidates, key=lambda item: item[2], reverse=True)[:40]
     pts = [(c[0], c[1]) for c in pool]
 
     pts_y = sorted(pts, key=lambda p: p[1])
-    top_band = [p for p in pts_y if p[1] < img_h * 0.35]
-    bot_band = [p for p in pts_y if p[1] > img_h * 0.65]
+    top_band = [p for p in pts_y if p[1] < img_h * 0.40]
+    bot_band = [p for p in pts_y if p[1] > img_h * 0.60]
 
-    if len(top_band) < 6 or len(bot_band) < 6:
+    if len(top_band) < 5 or len(bot_band) < 5 or (len(top_band) + len(bot_band)) < 10:
         return None
 
-    top_med_y = np.median([p[1] for p in top_band])
-    bot_med_y = np.median([p[1] for p in bot_band])
+    top_med_y = float(np.median([p[1] for p in top_band]))
+    bot_med_y = float(np.median([p[1] for p in bot_band]))
 
-    top_6 = sorted(sorted(top_band, key=lambda p: abs(p[1] - top_med_y))[:6], key=lambda p: p[0])
-    bot_6 = sorted(sorted(bot_band, key=lambda p: abs(p[1] - bot_med_y))[:6], key=lambda p: p[0])
+    # 中央値Yに近い候補を最大6個ずつ抽出
+    top_sel = sorted(sorted(top_band, key=lambda p: abs(p[1] - top_med_y))[:6], key=lambda p: p[0])
+    bot_sel = sorted(sorted(bot_band, key=lambda p: abs(p[1] - bot_med_y))[:6], key=lambda p: p[0])
 
-    if max(p[1] for p in top_6) - min(p[1] for p in top_6) > img_h * 0.08:
+    # 10〜11個しか見つからない場合、上下ペアのX座標から欠けた1〜2個を幾何補完する
+    if len(top_sel) < 6 or len(bot_sel) < 6:
+        if len(top_sel) == 6 and len(bot_sel) >= 4:
+            rebuilt_bot = []
+            for tx, _ in top_sel:
+                matches = [bp for bp in bot_sel if abs(bp[0] - tx) < img_w * 0.08]
+                if matches:
+                    best_bp = min(matches, key=lambda bp: abs(bp[0] - tx))
+                    rebuilt_bot.append(best_bp)
+                else:
+                    rebuilt_bot.append((tx, bot_med_y))
+            bot_sel = rebuilt_bot
+        elif len(bot_sel) == 6 and len(top_sel) >= 4:
+            rebuilt_top = []
+            for bx, _ in bot_sel:
+                matches = [tp for tp in top_sel if abs(tp[0] - bx) < img_w * 0.08]
+                if matches:
+                    best_tp = min(matches, key=lambda tp: abs(tp[0] - bx))
+                    rebuilt_top.append(best_tp)
+                else:
+                    rebuilt_top.append((bx, top_med_y))
+            top_sel = rebuilt_top
+        else:
+            return None
+
+    top_6 = top_sel[:6]
+    bot_6 = bot_sel[:6]
+
+    if max(p[1] for p in top_6) - min(p[1] for p in top_6) > img_h * 0.11:
         return None
-    if max(p[1] for p in bot_6) - min(p[1] for p in bot_6) > img_h * 0.08:
+    if max(p[1] for p in bot_6) - min(p[1] for p in bot_6) > img_h * 0.11:
         return None
 
     for idx in range(6):
-        if abs(top_6[idx][0] - bot_6[idx][0]) > img_w * 0.06:
+        if abs(top_6[idx][0] - bot_6[idx][0]) > img_w * 0.08:
             return None
 
     w_exam = top_6[1][0] - top_6[0][0]
     w_q1 = top_6[3][0] - top_6[2][0]
     w_q2 = top_6[5][0] - top_6[4][0]
-    if not (w_exam > img_w * 0.08 and w_q1 > w_exam * 1.15 and w_q2 > w_exam * 1.15):
+    if not (w_exam > img_w * 0.07 and w_q1 > w_exam * 1.10 and w_q2 > w_exam * 1.10):
         return None
 
-    if (top_6[2][0] - top_6[1][0]) < img_w * 0.01 or (top_6[4][0] - top_6[3][0]) < img_w * 0.01:
+    if (top_6[2][0] - top_6[1][0]) < img_w * 0.008 or (top_6[4][0] - top_6[3][0]) < img_w * 0.008:
         return None
 
     return top_6 + bot_6
@@ -1263,7 +1429,7 @@ def group_12_markers_robust(markers):
     return group_exam, group_q1, group_q2
 
 
-def detect_square_markers(gray_img, min_dist=12.5):
+def detect_square_markers(gray_img, min_dist=11.0):
     norm_h, norm_w = gray_img.shape
     blurred = cv2.GaussianBlur(gray_img, (5, 5), 0)
 
@@ -1272,9 +1438,9 @@ def detect_square_markers(gray_img, min_dist=12.5):
         if method_idx == 0:
             thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
         elif method_idx == 1:
-            thresh = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 31, 5)
+            thresh = cv2.adaptiveThreshold(blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 35, 6)
         else:
-            thresh = cv2.threshold(blurred, 90, 255, cv2.THRESH_BINARY_INV)[1]
+            thresh = cv2.threshold(blurred, 95, 255, cv2.THRESH_BINARY_INV)[1]
 
         contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         del thresh
@@ -1289,7 +1455,7 @@ def detect_square_markers(gray_img, min_dist=12.5):
             rect_area = float(bw * bh)
             solidity = area / rect_area if rect_area > 0 else 0
 
-            if 0.72 < aspect < 1.38 and (norm_w * 0.006) < bw < (norm_w * 0.04) and solidity > 0.78:
+            if 0.68 < aspect < 1.45 and (norm_w * 0.0055) < bw < (norm_w * 0.045) and solidity > 0.74:
                 cx, cy = x + bw / 2.0, y + bh / 2.0
                 if not any(abs(cx - mx) < min_dist and abs(cy - my) < min_dist for mx, my, _ in candidates):
                     score = solidity - abs(1.0 - aspect) * 0.25
@@ -1308,7 +1474,13 @@ def detect_square_markers(gray_img, min_dist=12.5):
 
 
 def auto_orient_and_get_markers(image):
-    small_img = cv2.resize(image, (1500, 1050), interpolation=cv2.INTER_AREA)
+    orig_h, orig_w = image.shape[:2]
+    max_side = max(orig_w, orig_h)
+    scale_small = min(1.0, 1400.0 / float(max_side)) if max_side > 0 else 1.0
+    sw = max(1, int(round(orig_w * scale_small)))
+    sh = max(1, int(round(orig_h * scale_small)))
+    small_img = cv2.resize(image, (sw, sh), interpolation=cv2.INTER_AREA) if scale_small < 1.0 else image.copy()
+
     last_markers = []
     last_msg = ""
 
@@ -1323,8 +1495,8 @@ def auto_orient_and_get_markers(image):
             else:
                 test_small = cv2.rotate(small_img, cv2.ROTATE_90_COUNTERCLOCKWISE)
 
-            h, w = test_small.shape[:2]
-            if w < h:
+            th, tw = test_small.shape[:2]
+            if tw < th:
                 if rot != 0:
                     del test_small
                 continue
@@ -1333,29 +1505,35 @@ def auto_orient_and_get_markers(image):
             if rot != 0:
                 del test_small
 
-            markers_small, msg = detect_square_markers(gray_small, min_dist=12.5)
+            markers_small, msg = detect_square_markers(gray_small, min_dist=11.0)
             del gray_small
 
-            scaled_markers = [(mx * 2.0, my * 2.0) for mx, my in markers_small]
+            if rot == 0:
+                oriented = image
+            elif rot == 1:
+                oriented = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
+            elif rot == 2:
+                oriented = cv2.rotate(image, cv2.ROTATE_180)
+            else:
+                oriented = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+            oh, ow = oriented.shape[:2]
+            sx = float(ow) / float(tw)
+            sy = float(oh) / float(th)
+            scaled_markers = [(mx * sx, my * sy) for mx, my in markers_small]
             last_markers, last_msg = scaled_markers, msg
 
             if len(scaled_markers) == 12 and msg == "マーカー12個検出成功":
-                if rot == 0:
-                    oriented = image
-                elif rot == 1:
-                    oriented = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
-                elif rot == 2:
-                    oriented = cv2.rotate(image, cv2.ROTATE_180)
-                else:
-                    oriented = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
                 return oriented, scaled_markers, f"向き自動検出完了 (回転:{rot*90}度): {msg}"
+            elif oriented is not image:
+                del oriented
     finally:
         del small_img
 
     return image, last_markers, f"向き補正不可: {last_msg}"
 
 # ---------------------------------------------------------
-# メイン解析処理（別スレッド実行対応・超省メモリ読み込み＆即時解放版）
+# メイン解析処理（別スレッド実行対応・超省メモリ＆影・斜め撮影耐性強化版）
 # ---------------------------------------------------------
 def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
     logs = []
@@ -1375,26 +1553,22 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
         else:
             pil_img = Image.open(image_source)
 
-        norm_w, norm_h = 3000, 2100
+        # アスペクト比を維持したまま長辺2400px以内に正規化（縦向き撮影・タブレット撮影の歪み防止）
+        max_norm_edge = 2400
         try:
-            pil_img.draft("RGB", (norm_w, norm_h))
+            pil_img.draft("RGB", (max_norm_edge, max_norm_edge))
         except Exception:
             pass
 
         pil_img = ImageOps.exif_transpose(pil_img)
-        if pil_img.width > norm_w or pil_img.height > norm_h:
-            pil_img.thumbnail((norm_w, norm_h), Image.Resampling.BILINEAR)
+        if max(pil_img.width, pil_img.height) > max_norm_edge:
+            pil_img.thumbnail((max_norm_edge, max_norm_edge), Image.Resampling.BILINEAR)
         if pil_img.mode != "RGB":
             pil_img = pil_img.convert("RGB")
 
         image = cv2.cvtColor(np.asarray(pil_img), cv2.COLOR_RGB2BGR)
         pil_img.close()
         pil_img = None
-
-        if (image.shape[1], image.shape[0]) != (norm_w, norm_h):
-            resized_norm = cv2.resize(image, (norm_w, norm_h), interpolation=cv2.INTER_AREA)
-            del image
-            image = resized_norm
 
         oriented_img, markers, orient_msg = auto_orient_and_get_markers(image)
         if oriented_img is not image:
@@ -1413,8 +1587,11 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
             warped_g = cv2.warpPerspective(gray, M, (target_w, target_h))
             warped_c = cv2.warpPerspective(oriented_img, M, (target_w, target_h))
 
-            _, bin_out = cv2.threshold(warped_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-            del warped_g
+            # 照明ムラ・タブレットや手の影を除去してから二値化
+            bg = cv2.GaussianBlur(warped_g, (51, 51), 0)
+            norm_g = cv2.divide(warped_g, bg, scale=255)
+            _, bin_out = cv2.threshold(norm_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+            del warped_g, bg, norm_g
             return bin_out, warped_c
 
         if len(markers) == 12:
@@ -1463,7 +1640,7 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                         cv2.rectangle(color_exam, (x1, y1), (x2, y2), (255, 165, 0), 1)
 
                     max_cnt = max(counts)
-                    if max_cnt > 150:
+                    if max_cnt > 140:
                         best_idx = counts.index(max_cnt)
                         best_d = digits[best_idx]
                         best_box = boxes[best_idx]
@@ -1510,7 +1687,7 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                             cv2.rectangle(color_img, (x1, y1), (x2, y2), (200, 200, 200), 1)
 
                         max_cnt = max(counts) if counts else 0
-                        MIN_PIXELS = 200
+                        MIN_PIXELS = 180
 
                         if max_cnt < MIN_PIXELS:
                             best_opt = "未マーク/無効"
@@ -1518,7 +1695,7 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                             best_idx = counts.index(max_cnt)
                             sorted_counts = sorted(counts, reverse=True)
 
-                            if len(sorted_counts) > 1 and sorted_counts[1] > MIN_PIXELS and (max_cnt - sorted_counts[1]) < 100:
+                            if len(sorted_counts) > 1 and sorted_counts[1] > MIN_PIXELS and (max_cnt - sorted_counts[1]) < 95:
                                 best_opt = "重複マーク"
                                 cv2.rectangle(color_img, (boxes[best_idx][0], boxes[best_idx][1]), (boxes[best_idx][2], boxes[best_idx][3]), (0, 0, 255), -1)
                             else:
@@ -1550,7 +1727,8 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
         del pil_img, image, oriented_img, gray
         gc.collect()
 
-    return recognized_test_id, recognized_exam_id, recognized_answers,            img_exam_bytes, img_q1_bytes, img_q2_bytes, logs
+    return recognized_test_id, recognized_exam_id, recognized_answers, \
+           img_exam_bytes, img_q1_bytes, img_q2_bytes, logs
 
 # ---------------------------------------------------------
 # 模範解答 AI自動読み取り関数
@@ -1702,7 +1880,7 @@ if mode == "生徒用":
     with tab_student_1:
         if st.session_state.step == 1:
             st.subheader("STEP 1: マークシートの撮影・選択")
-            st.info("📱 下の枠をタップして「撮影」を選ぶと、カメラが起動し**撮影完了と同時に自動で解析画面へ進みます**。")
+            st.info("📱 下の枠から**撮影したマークシート画像を選択**（またはカメラ撮影）すると、自動軽量化後に解析画面へ進みます。")
             
             uploaded_file = st.file_uploader(
                 "撮影するか、マークシート画像を選択してください",
@@ -1768,19 +1946,10 @@ if mode == "生徒用":
                     st.session_state.step = 1
                     st.rerun()
 
-            manual_input_style = "🔘 ラジオボタン（タップで選択）"
             if is_manual:
-                manual_input_style = st.radio(
-                    "入力方法の切り替え",
-                    ["🔘 ラジオボタン（タップで選択）", "⌨️ 数字を直接入力（全角も自動変換）"],
-                    horizontal=True,
-                    key="manual_input_style"
-                )
-                if "ラジオボタン" in manual_input_style:
-                    st.info(f"✍️ **ラジオボタン入力**：下の「TEST ID」と「STUDENT ID」を入力し、各問の番号（`1`〜`{NUM_OPTS}`）をタップして選択してください（未解答は「未」のままにし、全問入力後に一番下の確定ボタンを押します）。")
-                else:
-                    st.info(f"✍️ **エクセル形式 直接入力モード**：下の「TEST ID」と「STUDENT ID」を入力し、表の「解答」欄に各問の解答番号（`0`〜`{NUM_OPTS}`）を連続入力してください。全角数字も自動的に半角に変換されます（空欄は未解答になります）。")
+                st.info(f"✍️ 下の「TEST ID」と「STUDENT ID」を直接入力し、各問の番号（`1`〜`{NUM_OPTS}`）をタップして選択してください（未解答は「未」のままにします）。")
             else:
+                st.info(f"📱 「TEST ID」「STUDENT ID」に誤りがあれば直接入力で修正し、解答は間違いのある問題だけ正しい番号（`1`〜`{NUM_OPTS}`）をタップして直してください。")
                 with st.expander("🔍 デバッグ画像（タップして検出範囲と読み取り位置を確認）", expanded=False):
                     for l in st.session_state.get("logs", []): st.info(l)
                     c1, c2, c3 = st.columns([1, 1.5, 1.5])
@@ -1853,8 +2022,18 @@ if mode == "生徒用":
             current_test_max_q = t_cfg.get("max_questions", MAX_Q)
 
             st.markdown("---")
-            options = list(range(0, NUM_OPTS + 1)) + ["未マーク/無効", "重複マーク"]
-            radio_options = list(range(1, NUM_OPTS + 1)) + ["未"]
+            has_dup = any(
+                st.session_state.recognized_answers.get(f'Q{i}') == "重複マーク"
+                for i in range(1, current_test_max_q + 1)
+            )
+            has_zero = any(
+                st.session_state.recognized_answers.get(f'Q{i}') == 0
+                for i in range(1, current_test_max_q + 1)
+            )
+            radio_options = ([0] if has_zero else []) + list(range(1, NUM_OPTS + 1)) + ["未"] + (["重複"] if has_dup else [])
+
+            if has_dup:
+                st.warning("⚠️ 「重複マーク」と読み取られた問題があります（選択肢が「重複」になっています）。正しい番号をタップして直してください。")
 
             can_submit_pre = has_valid_ids and (not is_duplicate or confirm_overwrite)
             if not has_valid_ids:
@@ -1862,155 +2041,41 @@ if mode == "生徒用":
             elif is_duplicate and not confirm_overwrite:
                 st.info("👆 上書き保存する場合は、上の「はい、既に保存されている採点結果を上書きします」にチェックを入れてください。")
 
-            # 全問入力してから一括送信するフォーム（1問ごとのリロード・通信を防止）
-            form_key_student = f"student_ans_form_{norm_tid}_{current_test_max_q}_{is_manual}_{manual_input_style}"
+            # 全問確認・修正してから一括送信するフォーム（1問ごとのリロード・通信を防止）
+            form_key_student = f"student_ans_form_{norm_tid}_{current_test_max_q}_{is_manual}"
             with st.form(key=form_key_student):
                 radio_picked_map = {}
-                edited_left_df = None
-                edited_right_df = None
-                ocr_edited_left_df = None
-                ocr_edited_right_df = None
 
-                if is_manual and ("ラジオボタン" in manual_input_style):
-                    def render_student_radio_row(q_num):
-                        q_key = f'Q{q_num}'
-                        curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                        default_idx = radio_options.index(curr) if curr in radio_options else radio_options.index("未")
-                        q_c1, q_c2 = st.columns([0.42, 5.58], gap="small")
-                        q_c1.markdown(f'<div class="q-label-compact">問{q_num}</div>', unsafe_allow_html=True)
-                        radio_picked_map[q_key] = q_c2.radio(
-                            f"問{q_num}",
-                            options=radio_options,
-                            index=default_idx,
-                            horizontal=True,
-                            key=f"manual_radio_{q_key}",
-                            label_visibility="collapsed"
-                        )
+                def render_student_radio_row(q_num):
+                    q_key = f'Q{q_num}'
+                    curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
+                    if curr == "重複マーク" and "重複" in radio_options:
+                        default_idx = radio_options.index("重複")
+                    elif curr in radio_options:
+                        default_idx = radio_options.index(curr)
+                    else:
+                        default_idx = radio_options.index("未")
 
-                    st.markdown("##### 📝 解答欄 (問1 〜 問25)")
-                    for i in range(1, min(26, current_test_max_q + 1)):
+                    q_c1, q_c2 = st.columns([0.42, 5.58], gap="small")
+                    q_c1.markdown(f'<div class="q-label-compact">問{q_num}</div>', unsafe_allow_html=True)
+                    radio_picked_map[q_key] = q_c2.radio(
+                        f"問{q_num}",
+                        options=radio_options,
+                        index=default_idx,
+                        horizontal=True,
+                        key=f"manual_radio_{q_key}",
+                        label_visibility="collapsed"
+                    )
+
+                st.markdown("##### 📝 解答欄 (問1 〜 問25)")
+                for i in range(1, min(26, current_test_max_q + 1)):
+                    render_student_radio_row(i)
+
+                if current_test_max_q >= 26:
+                    st.markdown("---")
+                    st.markdown(f"##### 📝 解答欄 (問26 〜 問{current_test_max_q})")
+                    for i in range(26, current_test_max_q + 1):
                         render_student_radio_row(i)
-
-                    if current_test_max_q >= 26:
-                        st.markdown("---")
-                        st.markdown(f"##### 📝 解答欄 (問26 〜 問{current_test_max_q})")
-                        for i in range(26, current_test_max_q + 1):
-                            render_student_radio_row(i)
-
-                elif is_manual:
-                    # 数字を直接入力：エクセル形式（st.data_editor）
-                    left_rows = []
-                    for i in range(1, min(26, current_test_max_q + 1)):
-                        q_key = f'Q{i}'
-                        curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                        init_txt = str(curr) if isinstance(curr, int) else ""
-                        left_rows.append({"問題": f"問 {i}", "解答": init_txt})
-
-                    right_rows = []
-                    if current_test_max_q >= 26:
-                        for i in range(26, current_test_max_q + 1):
-                            q_key = f'Q{i}'
-                            curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                            init_txt = str(curr) if isinstance(curr, int) else ""
-                            right_rows.append({"問題": f"問 {i}", "解答": init_txt})
-
-                    col_left, col_right = st.columns(2)
-                    with col_left:
-                        st.markdown("##### ◀ 解答欄 (問1 〜 問25)")
-                        edited_left_df = st.data_editor(
-                            pd.DataFrame(left_rows),
-                            use_container_width=True,
-                            hide_index=True,
-                            num_rows="fixed",
-                            height=min(920, 38 + len(left_rows) * 35),
-                            disabled=["問題"],
-                            column_config={
-                                "問題": st.column_config.TextColumn("問題", width="small"),
-                                "解答": st.column_config.TextColumn(
-                                    f"解答 (0〜{NUM_OPTS})",
-                                    max_chars=2,
-                                    width="medium",
-                                ),
-                            },
-                            key=f"manual_excel_left_{norm_tid}_{current_test_max_q}",
-                        )
-                    with col_right:
-                        if current_test_max_q >= 26:
-                            st.markdown(f"##### ▶ 解答欄 (問26 〜 問{current_test_max_q})")
-                            edited_right_df = st.data_editor(
-                                pd.DataFrame(right_rows),
-                                use_container_width=True,
-                                hide_index=True,
-                                num_rows="fixed",
-                                height=min(920, 38 + len(right_rows) * 35),
-                                disabled=["問題"],
-                                column_config={
-                                    "問題": st.column_config.TextColumn("問題", width="small"),
-                                    "解答": st.column_config.TextColumn(
-                                        f"解答 (0〜{NUM_OPTS})",
-                                        max_chars=2,
-                                        width="medium",
-                                    ),
-                                },
-                                key=f"manual_excel_right_{norm_tid}_{current_test_max_q}",
-                            )
-                else:
-                    st.caption(f"💡 読み取られた番号を確認し、修正したい問題だけ「解答」欄をタップして数字（`0`〜`{NUM_OPTS}`）を書き換えてください（空欄は未解答になります）。")
-                    ocr_left_rows = []
-                    for i in range(1, min(26, current_test_max_q + 1)):
-                        q_key = f'Q{i}'
-                        curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                        init_txt = "" if curr == "未マーク/無効" else str(curr)
-                        ocr_left_rows.append({"問題": f"問 {i}", "解答": init_txt})
-
-                    ocr_right_rows = []
-                    if current_test_max_q >= 26:
-                        for i in range(26, current_test_max_q + 1):
-                            q_key = f'Q{i}'
-                            curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                            init_txt = "" if curr == "未マーク/無効" else str(curr)
-                            ocr_right_rows.append({"問題": f"問 {i}", "解答": init_txt})
-
-                    col_left, col_right = st.columns(2)
-                    with col_left:
-                        st.markdown("##### ◀ 解答欄 (問1 〜 問25)")
-                        ocr_edited_left_df = st.data_editor(
-                            pd.DataFrame(ocr_left_rows),
-                            use_container_width=True,
-                            hide_index=True,
-                            num_rows="fixed",
-                            height=min(920, 38 + len(ocr_left_rows) * 35),
-                            disabled=["問題"],
-                            column_config={
-                                "問題": st.column_config.TextColumn("問題", width="small"),
-                                "解答": st.column_config.TextColumn(
-                                    f"解答 (0〜{NUM_OPTS})",
-                                    max_chars=6,
-                                    width="medium",
-                                ),
-                            },
-                            key=f"ocr_excel_left_{norm_tid}_{current_test_max_q}",
-                        )
-                    with col_right:
-                        if current_test_max_q >= 26:
-                            st.markdown(f"##### ▶ 解答欄 (問26 〜 問{current_test_max_q})")
-                            ocr_edited_right_df = st.data_editor(
-                                pd.DataFrame(ocr_right_rows),
-                                use_container_width=True,
-                                hide_index=True,
-                                num_rows="fixed",
-                                height=min(920, 38 + len(ocr_right_rows) * 35),
-                                disabled=["問題"],
-                                column_config={
-                                    "問題": st.column_config.TextColumn("問題", width="small"),
-                                    "解答": st.column_config.TextColumn(
-                                        f"解答 (0〜{NUM_OPTS})",
-                                        max_chars=6,
-                                        width="medium",
-                                    ),
-                                },
-                                key=f"ocr_excel_right_{norm_tid}_{current_test_max_q}",
-                            )
 
                 st.markdown("---")
                 submitted_student = st.form_submit_button(
@@ -2028,170 +2093,125 @@ if mode == "生徒用":
 
             if submitted_student:
                 final_answers = {}
-                invalid_manual_qs = []
+                for q_num in range(1, current_test_max_q + 1):
+                    q_key = f'Q{q_num}'
+                    picked = radio_picked_map.get(q_key, "未")
+                    if picked == "未":
+                        val = "未マーク/無効"
+                    elif picked == "重複":
+                        val = "重複マーク"
+                    else:
+                        val = int(picked)
+                    st.session_state.recognized_answers[q_key] = val
+                    final_answers[q_key] = val
 
-                if is_manual and ("ラジオボタン" in manual_input_style):
-                    for q_num in range(1, current_test_max_q + 1):
-                        q_key = f'Q{q_num}'
-                        picked = radio_picked_map.get(q_key, "未")
-                        val = "未マーク/無効" if picked == "未" else int(picked)
-                        st.session_state.recognized_answers[q_key] = val
-                        st.session_state[f"manual_ans_{q_key}"] = "" if val == "未マーク/無効" else str(val)
-                        final_answers[q_key] = val
+                st.session_state.final_test_id = norm_tid
+                st.session_state.final_student_id = norm_sid
+                st.session_state.final_answers = final_answers
 
-                elif is_manual:
-                    all_excel_rows = []
-                    if edited_left_df is not None:
-                        all_excel_rows.extend(edited_left_df.to_dict(orient="records"))
-                    if edited_right_df is not None:
-                        all_excel_rows.extend(edited_right_df.to_dict(orient="records"))
+                t_id = st.session_state.final_test_id
+                s_id = st.session_state.final_student_id
+                
+                t_cfg_calc = load_test_config(t_id)
+                t_max_q_calc = t_cfg_calc.get("max_questions", MAX_Q)
 
-                    for idx_r, row_item in enumerate(all_excel_rows):
-                        q_num = idx_r + 1
-                        q_key = f'Q{q_num}'
-                        raw_in = "" if pd.isna(row_item.get("解答")) else str(row_item.get("解答", ""))
-                        norm_val, is_err = normalize_manual_answer(raw_in, NUM_OPTS)
-                        final_answers[q_key] = norm_val
-                        if is_err:
-                            invalid_manual_qs.append(f"問{q_num}（「{raw_in}」）")
-                        else:
-                            st.session_state.recognized_answers[q_key] = norm_val
-                            st.session_state[f"manual_radio_{q_key}"] = int(norm_val) if (isinstance(norm_val, int) and norm_val in radio_options) else "未"
-                else:
-                    all_ocr_rows = []
-                    if ocr_edited_left_df is not None:
-                        all_ocr_rows.extend(ocr_edited_left_df.to_dict(orient="records"))
-                    if ocr_edited_right_df is not None:
-                        all_ocr_rows.extend(ocr_edited_right_df.to_dict(orient="records"))
+                ans_key_calc = load_answer_key(t_id, t_max_q_calc)
+                pts_key_calc = load_points_key(t_id, t_max_q_calc)
+                spec_rules_calc = load_special_rules(t_id)
+                sections_config = load_sections_config(t_id)
 
-                    for idx_r, row_item in enumerate(all_ocr_rows):
-                        q_num = idx_r + 1
-                        q_key = f'Q{q_num}'
-                        raw_in = "" if pd.isna(row_item.get("解答")) else str(row_item.get("解答", ""))
-                        s_clean = to_halfwidth_str(raw_in)
-                        if s_clean in ("未マーク/無効", "重複マーク"):
-                            final_answers[q_key] = s_clean
-                            st.session_state.recognized_answers[q_key] = s_clean
-                        else:
-                            norm_val, is_err = normalize_manual_answer(raw_in, NUM_OPTS)
-                            final_answers[q_key] = norm_val
-                            if is_err:
-                                invalid_manual_qs.append(f"問{q_num}（「{raw_in}」）")
-                            else:
-                                st.session_state.recognized_answers[q_key] = norm_val
+                spec_q_map = {}
+                for r in spec_rules_calc:
+                    for q_num in get_rule_question_numbers(r):
+                        spec_q_map[f'Q{q_num}'] = r
 
-                if invalid_manual_qs:
-                    st.error(
-                        f"❌ **解答の入力エラー**: 次の設問に `0`〜`{NUM_OPTS}` 以外の文字が入力されています → {', '.join(invalid_manual_qs)}"
-                    )
-                else:
-                    st.session_state.final_test_id = norm_tid
-                    st.session_state.final_student_id = norm_sid
-                    st.session_state.final_answers = final_answers
+                rule_res = []
+                spec_q_correctness = {}
+                for r in spec_rules_calc:
+                    earned_pts, all_c, q_corr_map = evaluate_special_rule(r, final_answers, ans_key_calc)
+                    rule_res.append({"rule": r, "is_achieved": all_c, "earned": earned_pts})
+                    spec_q_correctness.update(q_corr_map)
 
-                    t_id = st.session_state.final_test_id
-                    s_id = st.session_state.final_student_id
+                t_score = 0
+                res_list = []
+                question_scores = {}
+                row_d = {
+                    '日時': get_jst_now_str(),
+                    'TEST ID': t_id,
+                    'STUDENT ID': s_id
+                }
+
+                for i in range(1, t_max_q_calc + 1):
+                    q = f'Q{i}'
+                    u_a = final_answers.get(q)
+                    c_a = ans_key_calc.get(q)
+                    pts = pts_key_calc.get(q, 2)
                     
-                    t_cfg_calc = load_test_config(t_id)
-                    t_max_q_calc = t_cfg_calc.get("max_questions", MAX_Q)
+                    if q in spec_q_map:
+                        is_c = spec_q_correctness.get(q, (u_a == c_a))
+                        sc = 0
+                    else:
+                        is_c = (u_a == c_a)
+                        sc = pts if is_c else 0
 
-                    ans_key_calc = load_answer_key(t_id, t_max_q_calc)
-                    pts_key_calc = load_points_key(t_id, t_max_q_calc)
-                    spec_rules_calc = load_special_rules(t_id)
-                    sections_config = load_sections_config(t_id)
+                    status = "〇" if is_c else "✕"
 
-                    spec_q_map = {}
-                    for r in spec_rules_calc:
-                        for q_num in get_rule_question_numbers(r):
-                            spec_q_map[f'Q{q_num}'] = r
+                    t_score += sc
+                    question_scores[q] = sc
+                    res_list.append({'問題': q, 'あなたのマーク': u_a, '正解': c_a, '判定': status, '獲得点数': int(sc)})
+                    row_d[q] = u_a
+                    row_d[f'{q}_正誤'] = 1 if is_c else 0
 
-                    rule_res = []
-                    spec_q_correctness = {}
-                    for r in spec_rules_calc:
-                        earned_pts, all_c, q_corr_map = evaluate_special_rule(r, final_answers, ans_key_calc)
-                        rule_res.append({"rule": r, "is_achieved": all_c, "earned": earned_pts})
-                        spec_q_correctness.update(q_corr_map)
+                for rr in rule_res:
+                    t_score += rr["earned"]
 
-                    t_score = 0
-                    res_list = []
-                    question_scores = {}
-                    row_d = {
-                        '日時': get_jst_now_str(),
-                        'TEST ID': t_id,
-                        'STUDENT ID': s_id
-                    }
+                row_d['合計点'] = int(t_score)
 
-                    for i in range(1, t_max_q_calc + 1):
-                        q = f'Q{i}'
-                        u_a = final_answers.get(q)
-                        c_a = ans_key_calc.get(q)
-                        pts = pts_key_calc.get(q, 2)
+                section_summary = []
+                if sections_config:
+                    for sec in sections_config:
+                        s_name = sec.get("name", "大問")
+                        s_start = sec.get("start", 1)
+                        s_end = sec.get("end", 1)
                         
-                        if q in spec_q_map:
-                            is_c = spec_q_correctness.get(q, (u_a == c_a))
-                            sc = 0
-                        else:
-                            is_c = (u_a == c_a)
-                            sc = pts if is_c else 0
+                        sec_score = 0
+                        sec_max_pts = 0
+                        
+                        for q_num in range(s_start, s_end + 1):
+                            q_k = f'Q{q_num}'
+                            sec_score += question_scores.get(q_k, 0)
+                            if q_k not in spec_q_map:
+                                sec_max_pts += pts_key_calc.get(q_k, 2)
+                        
+                        for rr in rule_res:
+                            r = rr["rule"]
+                            r_qs = get_rule_question_numbers(r)
+                            if r_qs:
+                                r_s, r_e = min(r_qs), max(r_qs)
+                                if r_s >= s_start and r_e <= s_end:
+                                    sec_max_pts += get_rule_max_points(r)
+                                    sec_score += rr["earned"]
 
-                        status = "〇" if is_c else "✕"
+                        sec_rate = round((sec_score / sec_max_pts * 100), 1) if sec_max_pts > 0 else 0.0
 
-                        t_score += sc
-                        question_scores[q] = sc
-                        res_list.append({'問題': q, 'あなたのマーク': u_a, '正解': c_a, '判定': status, '獲得点数': int(sc)})
-                        row_d[q] = u_a
-                        row_d[f'{q}_正誤'] = 1 if is_c else 0
+                        section_summary.append({
+                            "name": s_name,
+                            "range": f"問{s_start}〜問{s_end}",
+                            "score": sec_score,
+                            "max_score": sec_max_pts,
+                            "rate": sec_rate
+                        })
 
-                    for rr in rule_res:
-                        t_score += rr["earned"]
+                save_test_result_to_csv(row_d, overwrite=is_duplicate)
+                clear_image_session_cache()
+                st.session_state.manual_entry_mode = False
 
-                    row_d['合計点'] = int(t_score)
-
-                    section_summary = []
-                    if sections_config:
-                        for sec in sections_config:
-                            s_name = sec.get("name", "大問")
-                            s_start = sec.get("start", 1)
-                            s_end = sec.get("end", 1)
-                            
-                            sec_score = 0
-                            sec_max_pts = 0
-                            
-                            for q_num in range(s_start, s_end + 1):
-                                q_k = f'Q{q_num}'
-                                sec_score += question_scores.get(q_k, 0)
-                                if q_k not in spec_q_map:
-                                    sec_max_pts += pts_key_calc.get(q_k, 2)
-                            
-                            for rr in rule_res:
-                                r = rr["rule"]
-                                r_qs = get_rule_question_numbers(r)
-                                if r_qs:
-                                    r_s, r_e = min(r_qs), max(r_qs)
-                                    if r_s >= s_start and r_e <= s_end:
-                                        sec_max_pts += get_rule_max_points(r)
-                                        sec_score += rr["earned"]
-
-                            sec_rate = round((sec_score / sec_max_pts * 100), 1) if sec_max_pts > 0 else 0.0
-
-                            section_summary.append({
-                                "name": s_name,
-                                "range": f"問{s_start}〜問{s_end}",
-                                "score": sec_score,
-                                "max_score": sec_max_pts,
-                                "rate": sec_rate
-                            })
-
-                    save_test_result_to_csv(row_d, overwrite=is_duplicate)
-                    clear_image_session_cache()
-                    st.session_state.manual_entry_mode = False
-
-                    st.session_state.result_total_score = int(t_score)
-                    st.session_state.results_list = res_list
-                    st.session_state.section_summary = section_summary
-                    st.session_state.show_balloons = True
-                    st.session_state.step = 3
-                    st.rerun()
+                st.session_state.result_total_score = int(t_score)
+                st.session_state.results_list = res_list
+                st.session_state.section_summary = section_summary
+                st.session_state.show_balloons = True
+                st.session_state.step = 3
+                st.rerun()
 
         elif st.session_state.step == 3:
             st.subheader("STEP 3: 採点結果")
