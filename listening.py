@@ -8,7 +8,7 @@ import gc
 import uuid
 import time
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
@@ -86,50 +86,198 @@ GEMINI_KEY_FILE = os.path.join(DATA_DIR, "gemini_key.json")
 st.set_page_config(page_title="共通テスト採点・集計システム", layout="wide")
 
 # ---------------------------------------------------------
-# 画像解析用バックグラウンド順番待ち・同時実行数制御（40〜120人同時アクセス対策）
+# 画像解析用バックグラウンド順番待ち預かりシステム（FIFOキュー＋リアルタイム待ち人数表示）
 # ---------------------------------------------------------
-MAX_CONCURRENT_ANALYSIS = 4
-MAX_QUEUE_WAIT_SEC = 60.0
+MAX_CONCURRENT_ANALYSIS = 2
+MAX_QUEUE_WAIT_SEC = 180.0
+JOB_HEARTBEAT_TIMEOUT_SEC = 18.0
+JOB_RETENTION_SEC = 180.0
 
 class AnalysisQueueManager:
     def __init__(self, max_concurrent=MAX_CONCURRENT_ANALYSIS):
         self.max_concurrent = max_concurrent
-        self.semaphore = threading.Semaphore(max_concurrent)
-        self.executor = ThreadPoolExecutor(max_workers=max_concurrent)
-        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._queue = deque()
+        self._jobs = {}
         self._active_count = 0
-        self._waiting_count = 0
+        self._workers = []
+        for idx in range(max_concurrent):
+            t = threading.Thread(
+                target=self._worker_loop,
+                name=f"omr-worker-{idx}",
+                daemon=True,
+            )
+            t.start()
+            self._workers.append(t)
+
+    def _cleanup_stale_jobs_locked(self, now_ts):
+        stale_ids = []
+        for jid, job in self._jobs.items():
+            st_val = job["status"]
+            if st_val in ("done", "error", "expired", "cancelled"):
+                finished_at = job.get("finished_at", job["created_at"])
+                if now_ts - finished_at > JOB_RETENTION_SEC:
+                    stale_ids.append(jid)
+            elif st_val == "queued":
+                if (now_ts - job["last_seen"] > JOB_HEARTBEAT_TIMEOUT_SEC) or (now_ts - job["created_at"] > MAX_QUEUE_WAIT_SEC):
+                    job["status"] = "expired"
+                    job["error"] = "待機時間の超過または画面離脱のためスキップされました。"
+                    job["args"] = None
+                    job["kwargs"] = None
+                    job["finished_at"] = now_ts
+        for jid in stale_ids:
+            self._jobs.pop(jid, None)
+
+    def _worker_loop(self):
+        while True:
+            job = None
+            with self._cond:
+                while True:
+                    now_ts = time.time()
+                    self._cleanup_stale_jobs_locked(now_ts)
+                    while self._queue:
+                        cand_id = self._queue.popleft()
+                        cand = self._jobs.get(cand_id)
+                        if cand is None:
+                            continue
+                        if cand["status"] != "queued":
+                            continue
+                        if (now_ts - cand["last_seen"] > JOB_HEARTBEAT_TIMEOUT_SEC) or (now_ts - cand["created_at"] > MAX_QUEUE_WAIT_SEC):
+                            cand["status"] = "expired"
+                            cand["error"] = "待機時間の超過または画面離脱のためスキップされました。"
+                            cand["args"] = None
+                            cand["kwargs"] = None
+                            cand["finished_at"] = now_ts
+                            continue
+                        job = cand
+                        job["status"] = "running"
+                        job["started_at"] = now_ts
+                        self._active_count += 1
+                        break
+                    if job is not None:
+                        break
+                    self._cond.wait(timeout=2.0)
+
+            fn = job["fn"]
+            args = job["args"] or ()
+            kwargs = job["kwargs"] or {}
+            try:
+                res = fn(*args, **kwargs)
+                with self._cond:
+                    if job["status"] == "cancelled":
+                        job["args"] = None
+                        job["kwargs"] = None
+                        job["finished_at"] = time.time()
+                    else:
+                        job["status"] = "done"
+                        job["result"] = res
+                        job["args"] = None
+                        job["kwargs"] = None
+                        job["finished_at"] = time.time()
+            except Exception as exc:
+                with self._cond:
+                    job["status"] = "error"
+                    job["error"] = str(exc)
+                    job["args"] = None
+                    job["kwargs"] = None
+                    job["finished_at"] = time.time()
+            finally:
+                with self._cond:
+                    self._active_count = max(0, self._active_count - 1)
+                gc.collect()
+
+    def enqueue(self, fn, *args, **kwargs):
+        now_ts = time.time()
+        job_id = uuid.uuid4().hex
+        job = {
+            "id": job_id,
+            "fn": fn,
+            "args": args,
+            "kwargs": kwargs,
+            "status": "queued",
+            "created_at": now_ts,
+            "last_seen": now_ts,
+            "result": None,
+            "error": None,
+        }
+        with self._cond:
+            self._cleanup_stale_jobs_locked(now_ts)
+            self._jobs[job_id] = job
+            self._queue.append(job_id)
+            waiting_ahead = sum(
+                1 for qid in self._queue
+                if qid != job_id and self._jobs.get(qid, {}).get("status") == "queued"
+            )
+            ahead_count = self._active_count + waiting_ahead
+            self._cond.notify()
+        return job_id, ahead_count
+
+    def get_status(self, job_id):
+        now_ts = time.time()
+        with self._cond:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return {"status": "not_found", "ahead_count": 0, "waiting_ahead": 0, "active_count": self._active_count}
+            job["last_seen"] = now_ts
+            st_val = job["status"]
+            if st_val == "queued":
+                waiting_ahead = 0
+                for qid in self._queue:
+                    if qid == job_id:
+                        break
+                    q_job = self._jobs.get(qid)
+                    if q_job and q_job["status"] == "queued":
+                        waiting_ahead += 1
+                ahead_count = self._active_count + waiting_ahead
+                return {
+                    "status": "queued",
+                    "ahead_count": ahead_count,
+                    "waiting_ahead": waiting_ahead,
+                    "active_count": self._active_count,
+                }
+            elif st_val == "running":
+                return {
+                    "status": "running",
+                    "ahead_count": 0,
+                    "waiting_ahead": 0,
+                    "active_count": self._active_count,
+                }
+            else:
+                return {
+                    "status": st_val,
+                    "ahead_count": 0,
+                    "waiting_ahead": 0,
+                    "active_count": self._active_count,
+                    "error": job.get("error", ""),
+                }
+
+    def consume_result(self, job_id):
+        with self._cond:
+            job = self._jobs.pop(job_id, None)
+        if job is None:
+            raise RuntimeError("解析結果の有効期限が切れました。もう一度撮影してください。")
+        if job["status"] == "error":
+            raise RuntimeError(job.get("error") or "画像解析中にエラーが発生しました。")
+        if job["status"] != "done":
+            raise RuntimeError(job.get("error") or "解析が完了しませんでした。もう一度お試しください。")
+        return job["result"]
+
+    def cancel(self, job_id):
+        if not job_id:
+            return
+        with self._cond:
+            job = self._jobs.get(job_id)
+            if job is not None:
+                job["status"] = "cancelled"
+                job["args"] = None
+                job["kwargs"] = None
+                job["result"] = None
+                job["finished_at"] = time.time()
 
     def get_stats(self):
-        with self._lock:
-            return self._active_count, self._waiting_count
-
-    def _run_with_slot(self, fn, *args, **kwargs):
-        acquired = self.semaphore.acquire(timeout=MAX_QUEUE_WAIT_SEC)
-        with self._lock:
-            self._waiting_count = max(0, self._waiting_count - 1)
-            if acquired:
-                self._active_count += 1
-        if not acquired:
-            raise TimeoutError("アクセスが集中しているため待機時間を超えました。数秒おいて再度お試しください。")
-        try:
-            return fn(*args, **kwargs)
-        finally:
-            with self._lock:
-                self._active_count = max(0, self._active_count - 1)
-            self.semaphore.release()
-
-    def submit(self, fn, *args, **kwargs):
-        with self._lock:
-            self._waiting_count += 1
-            queue_pos = self._active_count + self._waiting_count
-        try:
-            future = self.executor.submit(self._run_with_slot, fn, *args, **kwargs)
-            return future, queue_pos
-        except Exception:
-            with self._lock:
-                self._waiting_count = max(0, self._waiting_count - 1)
-            raise
+        with self._cond:
+            waiting = sum(1 for qid in self._queue if self._jobs.get(qid, {}).get("status") == "queued")
+            return self._active_count, waiting
 
 @st.cache_resource
 def get_analysis_queue_manager():
@@ -946,6 +1094,12 @@ def _on_student_form_submit():
     st.session_state["_student_form_submitted"] = True
 
 def clear_image_session_cache():
+    pending_jid = st.session_state.pop("pending_analysis_job_id", None)
+    if pending_jid:
+        try:
+            get_analysis_queue_manager().cancel(pending_jid)
+        except Exception:
+            pass
     for k in ["img_exam", "img_q1", "img_q2"]:
         if k in st.session_state:
             st.session_state[k] = None
@@ -1923,47 +2077,115 @@ if mode == "生徒用":
     with tab_student_1:
         if st.session_state.step == 1:
             st.subheader("STEP 1: マークシートの撮影・選択")
-            st.info("📱 下の枠から**撮影したマークシート画像を選択**（またはカメラ撮影）すると、自動軽量化後に解析画面へ進みます。")
-            
-            uploaded_file = st.file_uploader(
-                "撮影するか、マークシート画像を選択してください",
-                type=["jpg", "jpeg", "png"],
-                key=f"sheet_uploader_{st.session_state.uploader_nonce}"
-            )
-            
-            if uploaded_file is not None:
-                queue_notice = st.empty()
-                file_bytes = None
-                try:
-                    file_bytes = uploaded_file.getvalue()
-                    q_mgr = get_analysis_queue_manager()
-                    future, queue_pos = q_mgr.submit(analyze_mark_sheet, file_bytes, MAX_Q, NUM_OPTS)
-                    if queue_pos > MAX_CONCURRENT_ANALYSIS:
-                        queue_notice.info(f"⏳ アクセス集中につき順番に読み取り中です（現在の順番: {queue_pos} 番目・そのままお待ちください）...")
-                    with st.spinner("マークを自動読み取り中...（画面を閉じずにお待ちください）"):
-                        test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result(timeout=MAX_QUEUE_WAIT_SEC + 5.0)
+            q_mgr = get_analysis_queue_manager()
+            pending_job_id = st.session_state.get("pending_analysis_job_id")
 
-                    queue_notice.empty()
-                    clear_step2_input_state()
-                    st.session_state.manual_entry_mode = False
-                    st.session_state.recognized_test_id = test_id
-                    st.session_state.recognized_exam_id = exam_id
-                    st.session_state.recognized_answers = answers
-                    st.session_state.img_exam = img_exam
-                    st.session_state.img_q1 = img_q1
-                    st.session_state.img_q2 = img_q2
-                    st.session_state.logs = logs
-                    st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
-                    st.session_state.step = 2
+            if pending_job_id:
+                # 順番待ち中はサーバー側・クライアント側のアイドルタイムアウトで切断されないよう活動時刻を維持
+                st.session_state["last_user_action_ts"] = time.time()
+                components.html(
+                    "<script>try { (window.top || window.parent || window)._lastActivityTime = Date.now(); } catch(e) {}</script>",
+                    height=0,
+                )
+                status_info = q_mgr.get_status(pending_job_id)
+                job_state = status_info.get("status", "not_found")
+
+                if job_state == "queued":
+                    ahead_cnt = status_info.get("ahead_count", 0)
+                    st.markdown(
+                        f"""
+                        <div style="background:#eff6ff;border:2px solid #3b82f6;border-radius:12px;padding:18px 20px;margin:12px 0;">
+                            <div style="font-size:1.15rem;font-weight:700;color:#1e3a8a;margin-bottom:6px;">
+                                ⏳ ただいま順番に処理しています。もう少しお待ちください。
+                            </div>
+                            <div style="font-size:1.05rem;font-weight:600;color:#1d4ed8;margin-bottom:8px;">
+                                あなたの前にあと <span style="font-size:1.35rem;background:#dbeafe;padding:2px 10px;border-radius:8px;">{ahead_cnt}</span> 人待っています
+                            </div>
+                            <div style="font-size:0.88rem;color:#334155;">
+                                送信された画像データはサーバーで安全にお預かりしています。画面を閉じずにそのままお待ちください（完了すると自動で次の画面に切り替わります）。
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                    if st.button("✖ 順番待ちをキャンセルして戻る", type="secondary"):
+                        q_mgr.cancel(pending_job_id)
+                        st.session_state.pop("pending_analysis_job_id", None)
+                        st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+                        st.rerun()
+                    time.sleep(0.8)
                     st.rerun()
-                except Exception as q_err:
-                    queue_notice.empty()
+
+                elif job_state == "running":
+                    st.markdown(
+                        """
+                        <div style="background:#ecfdf5;border:2px solid #10b981;border-radius:12px;padding:18px 20px;margin:12px 0;">
+                            <div style="font-size:1.15rem;font-weight:700;color:#065f46;margin-bottom:6px;">
+                                🔍 あなたのマークシートを現在読み取り中です！
+                            </div>
+                            <div style="font-size:0.95rem;color:#047857;">
+                                あと1〜2秒で結果確認画面へ自動的に切り替わります。そのままお待ちください...
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+                    time.sleep(0.5)
+                    st.rerun()
+
+                elif job_state == "done":
+                    try:
+                        test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = q_mgr.consume_result(pending_job_id)
+                        st.session_state.pop("pending_analysis_job_id", None)
+                        clear_step2_input_state()
+                        st.session_state.manual_entry_mode = False
+                        st.session_state.recognized_test_id = test_id
+                        st.session_state.recognized_exam_id = exam_id
+                        st.session_state.recognized_answers = answers
+                        st.session_state.img_exam = img_exam
+                        st.session_state.img_q1 = img_q1
+                        st.session_state.img_q2 = img_q2
+                        st.session_state.logs = logs
+                        st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+                        st.session_state.step = 2
+                        st.rerun()
+                    except Exception as consume_err:
+                        st.session_state.pop("pending_analysis_job_id", None)
+                        st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+                        st.error(f"⚠️ 読み取り結果の取得中にエラーが発生しました（{consume_err}）。もう一度お試しください。")
+
+                else:
+                    err_detail = status_info.get("error") or "待機時間が経過したか、通信が中断されました。"
+                    st.session_state.pop("pending_analysis_job_id", None)
                     st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
-                    st.error(f"⚠️ 読み取りが混み合っているかエラーが発生しました（{q_err}）。もう一度撮影するか、下の「手動で自分の解答を入力する」をご利用ください。")
-                finally:
-                    if file_bytes is not None:
+                    st.error(f"⚠️ {err_detail} もう一度画像を選択するか、下の「手動で自分の解答を入力する」をご利用ください。")
+
+            if not st.session_state.get("pending_analysis_job_id"):
+                st.info("📱 下の枠から**撮影したマークシート画像を選択**（またはカメラ撮影）すると、自動軽量化後に順番に解析画面へ進みます。")
+
+                uploaded_file = st.file_uploader(
+                    "撮影するか、マークシート画像を選択してください",
+                    type=["jpg", "jpeg", "png"],
+                    key=f"sheet_uploader_{st.session_state.uploader_nonce}"
+                )
+
+                if uploaded_file is not None:
+                    file_bytes = None
+                    try:
+                        file_bytes = uploaded_file.getvalue()
+                        job_id, _ = q_mgr.enqueue(analyze_mark_sheet, file_bytes, MAX_Q, NUM_OPTS)
+                        st.session_state["pending_analysis_job_id"] = job_id
+                        st.session_state["last_user_action_ts"] = time.time()
+                        st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
                         del file_bytes
-                    gc.collect()
+                        file_bytes = None
+                        gc.collect()
+                        st.rerun()
+                    except Exception as q_err:
+                        if file_bytes is not None:
+                            del file_bytes
+                        st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+                        st.error(f"⚠️ 受付処理中にエラーが発生しました（{q_err}）。もう一度撮影するか、下の「手動で自分の解答を入力する」をご利用ください。")
 
             st.markdown("---")
             st.caption("📷 画像がうまく認識されない場合や、カメラを使えない場合はこちらから直接入力できます。")
@@ -2583,21 +2805,290 @@ elif mode == "教員用":
         
         ref_t_cfg = load_test_config(selected_test_id)
         ref_total_score = ref_t_cfg.get("total_score", 100)
-        ref_max_q = ref_t_cfg.get("max_questions", MAX_Q)
+        ref_max_q = int(ref_t_cfg.get("max_questions", MAX_Q))
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("提出者数", f"{len(df_display)} 人")
-        m2.metric("平均点", f"{round(df_display['合計点'].mean(), 1)} 点 / {ref_total_score} 点")
-        m3.metric("最高点", f"{int(df_display['合計点'].max())} 点")
-        m4.metric("最低点", f"{int(df_display['合計点'].min())} 点")
+        m1.metric("提出枚数", f"{len(df_display)} 枚")
+        m2.metric("全平均点", f"{round(df_display['合計点'].mean(), 1)} 点" if not df_display.empty else "0 点")
+        max_score = int(df_display['合計点'].max()) if not df_display.empty and not pd.isna(df_display['合計点'].max()) else 0
+        m3.metric("最高点", f"{max_score} 点 / {ref_total_score} 点")
+        m4.metric("最低点", f"{int(df_display['合計点'].min())} 点" if not df_display.empty and not pd.isna(df_display['合計点'].min()) else "0 点")
+
+        # -----------------------------------------------------
+        # 誤登録・不要データの検索・削除
+        # -----------------------------------------------------
+        with st.expander("🧹 誤登録・不要データの検索・削除", expanded=False):
+            st.caption("生徒が別の TEST ID に誤って登録したデータや不要な送信データを、クラス・STUDENT ID・提出日時から探して削除できます。")
+            if not df_display.empty:
+                f_col1, f_col2, f_col3 = st.columns([1.2, 1.3, 1.5])
+                with f_col1:
+                    cls_filter_opt = st.selectbox(
+                        "クラスで絞り込み",
+                        ["全クラス", "31組", "32組", "33組", "34組", "35組", "36組", "その他 (31〜36以外)"],
+                        key=f"cleanup_cls_{selected_test_id}"
+                    )
+                with f_col2:
+                    sid_search_txt = st.text_input(
+                        "STUDENT ID 検索（例: 3215）",
+                        value="",
+                        key=f"cleanup_sid_{selected_test_id}"
+                    ).strip()
+                with f_col3:
+                    cleanup_sort_opt = st.selectbox(
+                        "並べ替え順序",
+                        ["提出日時順（新しい順）", "生徒ID順（昇順）", "低得点順（昇順）", "高得点順（降順）"],
+                        key=f"cleanup_sort_{selected_test_id}"
+                    )
+
+                df_cand = df_display.copy()
+                df_cand['_cls_code'] = df_cand['STUDENT ID'].astype(str).str[:2] if 'STUDENT ID' in df_cand.columns else ""
+
+                if cls_filter_opt != "全クラス":
+                    if cls_filter_opt == "その他 (31〜36以外)":
+                        df_cand = df_cand[~df_cand['_cls_code'].isin(["31", "32", "33", "34", "35", "36"])]
+                    else:
+                        target_c = cls_filter_opt.replace("組", "")
+                        df_cand = df_cand[df_cand['_cls_code'] == target_c]
+
+                if sid_search_txt:
+                    sid_norm_q = to_halfwidth_str(sid_search_txt)
+                    df_cand = df_cand[df_cand['STUDENT ID'].astype(str).str.contains(sid_norm_q, na=False)]
+
+                if cleanup_sort_opt == "提出日時順（新しい順）" and '日時' in df_cand.columns:
+                    df_cand = df_cand.sort_values(by='日時', ascending=False).reset_index(drop=True)
+                elif cleanup_sort_opt == "生徒ID順（昇順）" and 'STUDENT ID' in df_cand.columns:
+                    df_cand = df_cand.sort_values(by=['STUDENT ID', '日時'], ascending=[True, True]).reset_index(drop=True)
+                elif cleanup_sort_opt == "低得点順（昇順）":
+                    df_cand = df_cand.sort_values(by=['合計点', 'STUDENT ID'], ascending=[True, True]).reset_index(drop=True)
+                elif cleanup_sort_opt == "高得点順（降順）":
+                    df_cand = df_cand.sort_values(by=['合計点', 'STUDENT ID'], ascending=[False, True]).reset_index(drop=True)
+
+                if df_cand.empty:
+                    st.info("条件に一致するデータは見つかりませんでした。")
+                else:
+                    st.caption(f"表示件数: **{len(df_cand)} 件**（削除したい行の「削除選択」にチェックを入れて下の削除ボタンを押してください）")
+
+                    sel_all_key = f"cleanup_sel_all_{selected_test_id}"
+                    if sel_all_key not in st.session_state:
+                        st.session_state[sel_all_key] = False
+
+                    cleanup_editor_key = f"cleanup_editor_{selected_test_id}_{cls_filter_opt}_{sid_search_txt}_{cleanup_sort_opt}"
+
+                    b_col1, b_col2, _ = st.columns([1.3, 1.3, 2.4])
+                    with b_col1:
+                        if st.button("☑️ 表示中をすべて選択", key=f"btn_chk_all_{selected_test_id}", use_container_width=True):
+                            st.session_state[sel_all_key] = True
+                            st.session_state.pop(cleanup_editor_key, None)
+                            st.rerun()
+                    with b_col2:
+                        if st.button("⬜ 選択をすべて解除", key=f"btn_unchk_all_{selected_test_id}", use_container_width=True):
+                            st.session_state[sel_all_key] = False
+                            st.session_state.pop(cleanup_editor_key, None)
+                            st.rerun()
+
+                    preview_rows = []
+                    for _, r_cand in df_cand.iterrows():
+                        c_code = str(r_cand.get('_cls_code', ''))
+                        cls_disp = f"{c_code}組" if c_code in ["31", "32", "33", "34", "35", "36"] else "その他"
+                        sample_ans = " / ".join([f"Q{qi}:{r_cand.get(f'Q{qi}', '-')}" for qi in range(1, 6) if f'Q{qi}' in df_cand.columns])
+                        preview_rows.append({
+                            "削除選択": bool(st.session_state[sel_all_key]),
+                            "STUDENT ID": str(r_cand.get("STUDENT ID", "")),
+                            "クラス": cls_disp,
+                            "合計点": int(r_cand["合計点"]) if pd.notna(r_cand["合計点"]) else 0,
+                            "提出日時": str(r_cand.get("日時", "")),
+                            "解答例 (Q1〜Q5)": sample_ans,
+                        })
+
+                    edited_cleanup_df = st.data_editor(
+                        pd.DataFrame(preview_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        disabled=["STUDENT ID", "クラス", "合計点", "提出日時", "解答例 (Q1〜Q5)"],
+                        column_config={
+                            "削除選択": st.column_config.CheckboxColumn("削除選択", width="small"),
+                            "STUDENT ID": st.column_config.TextColumn("STUDENT ID", width="small"),
+                            "クラス": st.column_config.TextColumn("クラス", width="small"),
+                            "合計点": st.column_config.NumberColumn("合計点", format="%d 点", width="small"),
+                            "提出日時": st.column_config.TextColumn("提出日時", width="medium"),
+                            "解答例 (Q1〜Q5)": st.column_config.TextColumn("解答例 (Q1〜Q5)", width="medium"),
+                        },
+                        key=cleanup_editor_key
+                    )
+
+                    cleanup_mask = edited_cleanup_df["削除選択"] == True
+                    if cleanup_mask.any():
+                        del_n = int(cleanup_mask.sum())
+                        if st.button(f"🗑️ 選択した {del_n} 件の誤登録・不要データを削除する", type="primary", key=f"btn_exec_cleanup_{selected_test_id}"):
+                            uids_cleanup = df_cand.loc[cleanup_mask, "_record_uid"].tolist()
+                            delete_rows_from_csv(uids_cleanup)
+                            clear_results_read_cache()
+                            st.session_state[sel_all_key] = False
+                            st.session_state.pop(cleanup_editor_key, None)
+                            st.success(f"✅ {del_n} 件の不要データを削除しました（平均点・正答率に即時反映されます）。")
+                            st.rerun()
 
         st.markdown("---")
-        tab_t1, tab_t2 = st.tabs(["📋 生徒別 成績一覧", "📊 設問別 正答率・分析"])
+        tab_t_cls, tab_t1, tab_t2 = st.tabs([
+            "🏫 クラス別集計・ワースト5問題",
+            "📋 生徒別 成績一覧・Excel出力",
+            "📊 設問別 正答率・分析（全体）"
+        ])
 
+        # -----------------------------------------------------
+        # タブ1: クラス別平均点 & クラス別 正答率ワースト5問題
+        # -----------------------------------------------------
+        with tab_t_cls:
+            st.subheader("1. クラス別平均点（STUDENT ID 左2桁: 31〜36）")
+            if 'STUDENT ID' in df_display.columns and not df_display.empty:
+                df_cls = df_display.copy()
+                df_cls['クラスコード'] = df_cls['STUDENT ID'].astype(str).str[:2]
+                target_classes = ["31", "32", "33", "34", "35", "36"]
+                
+                class_rows = []
+                for c_code in target_classes:
+                    sub_df = df_cls[df_cls['クラスコード'] == c_code]
+                    cnt = len(sub_df)
+                    if cnt > 0:
+                        avg_sc = round(sub_df['合計点'].mean(), 1)
+                        max_sc = int(sub_df['合計点'].max()) if not pd.isna(sub_df['合計点'].max()) else 0
+                        min_sc = int(sub_df['合計点'].min()) if not pd.isna(sub_df['合計点'].min()) else 0
+                        class_rows.append({"クラス": f"{c_code}組", "提出人数": f"{cnt} 人", "平均点": f"{avg_sc} 点", "最高点": f"{max_sc} 点", "最低点": f"{min_sc} 点"})
+                    else:
+                        class_rows.append({"クラス": f"{c_code}組", "提出人数": "0 人", "平均点": "-", "最高点": "-", "最低点": "-"})
+
+                other_df = df_cls[~df_cls['クラスコード'].isin(target_classes)]
+                if len(other_df) > 0:
+                    class_rows.append({
+                        "クラス": "その他 (31〜36以外)",
+                        "提出人数": f"{len(other_df)} 人",
+                        "平均点": f"{round(other_df['合計点'].mean(), 1)} 点",
+                        "最高点": f"{int(other_df['合計点'].max())} 点",
+                        "最低点": f"{int(other_df['合計点'].min())} 点"
+                    })
+
+                st.dataframe(pd.DataFrame(class_rows), use_container_width=True, hide_index=True)
+
+                st.markdown("---")
+                st.subheader("2. クラス別 正答率ワースト5問題")
+                ref_ans_key = load_answer_key(selected_test_id, ref_max_q)
+
+                def get_class_worst5(sub_df, max_q, ans_key):
+                    if sub_df.empty:
+                        return []
+                    q_stats = []
+                    for i in range(1, max_q + 1):
+                        q = f'Q{i}'
+                        corr_col = f'{q}_正誤'
+                        wrong_mask = None
+                        if corr_col in sub_df.columns:
+                            corr_series = pd.to_numeric(sub_df[corr_col], errors='coerce')
+                            acc_val = corr_series.mean() * 100
+                            wrong_mask = (corr_series == 0)
+                        elif q in sub_df.columns:
+                            c_ans = str(ans_key.get(q, "")).strip()
+                            u_ser = sub_df[q].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
+                            acc_val = (u_ser == c_ans).mean() * 100
+                            wrong_mask = (u_ser != c_ans)
+                        else:
+                            continue
+                        if pd.isna(acc_val):
+                            continue
+
+                        most_common_wrong = "-"
+                        if q in sub_df.columns and wrong_mask is not None:
+                            wrong_raw = (
+                                sub_df.loc[wrong_mask, q]
+                                .dropna()
+                                .astype(str)
+                                .str.strip()
+                                .str.replace(r'\.0$', '', regex=True)
+                            )
+                            valid_wrong = wrong_raw[~wrong_raw.isin(['', '-', '0', 'nan', 'None', 'NaN'])]
+                            if not valid_wrong.empty:
+                                vc = valid_wrong.value_counts()
+                                max_cnt = vc.max()
+                                top_nums = sorted(
+                                    vc[vc == max_cnt].index.tolist(),
+                                    key=lambda x: int(x) if x.isdigit() else 999
+                                )
+                                most_common_wrong = ", ".join(top_nums)
+                            elif not wrong_raw.empty:
+                                most_common_wrong = "未解答"
+
+                        q_stats.append({
+                            '問題番号': q,
+                            '正答率': f"{float(acc_val):.1f}%",
+                            '最多の誤答': most_common_wrong,
+                            '_acc_num': float(acc_val),
+                            '_q_num': i
+                        })
+                    q_stats.sort(key=lambda x: (x['_acc_num'], x['_q_num']))
+                    return [
+                        {
+                            '順位': f"{rank_idx + 1}位",
+                            '問題番号': item['問題番号'],
+                            '正答率': item['正答率'],
+                            '最多の誤答': item['最多の誤答']
+                        }
+                        for rank_idx, item in enumerate(q_stats[:5])
+                    ]
+
+                display_class_groups = [(f"{c_code}組", df_cls[df_cls['クラスコード'] == c_code]) for c_code in target_classes]
+                if len(other_df) > 0:
+                    display_class_groups.append(("その他 (31〜36以外)", other_df))
+
+                for row_start in range(0, len(display_class_groups), 3):
+                    cols_w = st.columns(3)
+                    for col_offset in range(3):
+                        idx_cls = row_start + col_offset
+                        if idx_cls >= len(display_class_groups):
+                            break
+                        cls_label, sub_cls_df = display_class_groups[idx_cls]
+                        with cols_w[col_offset]:
+                            with st.container(border=True):
+                                st.markdown(f"**🏫 {cls_label}**（提出: {len(sub_cls_df)} 人）")
+                                worst5_rows = get_class_worst5(sub_cls_df, ref_max_q, ref_ans_key)
+                                if worst5_rows:
+                                    st.dataframe(
+                                        pd.DataFrame(worst5_rows),
+                                        use_container_width=True,
+                                        hide_index=True,
+                                        column_config={
+                                            "順位": st.column_config.TextColumn("順位", width="small"),
+                                            "問題番号": st.column_config.TextColumn("問題番号", width="small"),
+                                            "正答率": st.column_config.TextColumn("正答率", width="small"),
+                                            "最多の誤答": st.column_config.TextColumn("最多の誤答", width="small"),
+                                        }
+                                    )
+                                else:
+                                    st.caption("提出データがまだありません。")
+            else:
+                st.info("提出データがまだありません。")
+
+        # -----------------------------------------------------
+        # タブ2: 生徒別 成績一覧・Excel出力
+        # -----------------------------------------------------
         with tab_t1:
-            df_sorted = df_display.sort_values(by=['STUDENT ID', '日時']).copy()
-            drop_internal = [c for c in ['_record_uid'] if c in df_sorted.columns]
-            df_export = df_sorted.drop(columns=drop_internal)
+            sort_option = st.radio(
+                "🔄 並べ替え順序を選択：",
+                ["生徒ID順（昇順）", "入力日時順（新しい順）", "高得点順（降順）", "低得点順（昇順）"],
+                horizontal=True,
+                key=f"sort_opt_{selected_test_id}"
+            )
+
+            df_sorted = df_display.copy()
+            if sort_option == "生徒ID順（昇順）" and 'STUDENT ID' in df_sorted.columns:
+                df_sorted = df_sorted.sort_values(by=['STUDENT ID', '日時'], ascending=[True, True]).reset_index(drop=True)
+            elif sort_option == "入力日時順（新しい順）" and '日時' in df_sorted.columns:
+                df_sorted = df_sorted.sort_values(by='日時', ascending=False).reset_index(drop=True)
+            elif sort_option == "高得点順（降順）":
+                df_sorted = df_sorted.sort_values(by=['合計点', 'STUDENT ID'], ascending=[False, True]).reset_index(drop=True)
+            elif sort_option == "低得点順（昇順）":
+                df_sorted = df_sorted.sort_values(by=['合計点', 'STUDENT ID'], ascending=[True, True]).reset_index(drop=True)
+
+            drop_internal = [c for c in df_sorted.columns if str(c).startswith('_')]
+            df_export = df_sorted.drop(columns=drop_internal).copy()
 
             base_cols = ['日時', 'TEST ID', 'STUDENT ID', '合計点']
             q_cols = [f'Q{i}' for i in range(1, ref_max_q + 1) if f'Q{i}' in df_export.columns]
@@ -2605,8 +3096,6 @@ elif mode == "教員用":
             ordered_cols = [c for c in base_cols if c in df_export.columns] + q_cols + c_cols
             extra_cols = [c for c in df_export.columns if c not in ordered_cols]
             df_export = df_export[ordered_cols + extra_cols]
-
-            st.dataframe(df_export, hide_index=True, use_container_width=True)
 
             col_dl1, col_dl2 = st.columns(2)
             with col_dl1:
@@ -2633,9 +3122,40 @@ elif mode == "教員用":
                 else:
                     st.caption("※ Excel出力には openpyxl が必要です（CSVダウンロードをご利用ください）。")
 
+            st.caption("💡 テストデータや重複登録されたデータなど、不要な行の左端にある「削除選択」にチェックを入れて「削除する」を押すとデータを消去できます。")
+            df_edit = df_export.copy()
+            df_edit.insert(0, '削除選択', False)
+
+            edited_df = st.data_editor(
+                df_edit,
+                use_container_width=True,
+                hide_index=True,
+                disabled=[col for col in df_edit.columns if col != '削除選択'],
+                key=f"editor_{selected_test_id}_{sort_option}"
+            )
+
+            selected_rows_mask = edited_df['削除選択'] == True
+            if selected_rows_mask.any():
+                num_selected = int(selected_rows_mask.sum())
+                if st.button(f"🗑️ チェックした {num_selected} 件のデータを削除する", type="primary", key=f"btn_del_list_{selected_test_id}"):
+                    uids_to_remove = df_sorted.loc[selected_rows_mask, '_record_uid'].tolist()
+                    delete_rows_from_csv(uids_to_remove)
+                    clear_results_read_cache()
+                    st.success(f"{num_selected} 件のデータを削除しました。")
+                    st.rerun()
+
+        # -----------------------------------------------------
+        # タブ3: 設問別 正答率・分析（全体）
+        # -----------------------------------------------------
         with tab_t2:
             ans_key_t = load_answer_key(selected_test_id, ref_max_q)
             pts_key_t = load_points_key(selected_test_id, ref_max_q)
+            q_sort_t = st.radio(
+                "並べ替え順序",
+                ["問題番号順（昇順）", "正答率の低い順", "正答率の高い順"],
+                horizontal=True,
+                key=f"teacher_q_sort_{selected_test_id}"
+            )
             q_stats_rows = []
             for i in range(1, ref_max_q + 1):
                 q = f'Q{i}'
@@ -2649,9 +3169,14 @@ elif mode == "教員用":
                     '問題': q,
                     '正解': ans_key_t.get(q, '-'),
                     '配点': pts_key_t.get(q, 0),
-                    '正答率 (%)': acc
+                    '正答率 (%)': acc,
+                    '_q_num': i
                 })
-            df_q_stats = pd.DataFrame(q_stats_rows)
+            if q_sort_t == "正答率の低い順":
+                q_stats_rows.sort(key=lambda x: (x['正答率 (%)'], x['_q_num']))
+            elif q_sort_t == "正答率の高い順":
+                q_stats_rows.sort(key=lambda x: (-x['正答率 (%)'], x['_q_num']))
+            df_q_stats = pd.DataFrame([{k: v for k, v in r.items() if k != '_q_num'} for r in q_stats_rows])
             st.dataframe(df_q_stats, hide_index=True, use_container_width=True)
     else:
         st.info("まだ採点データが登録されていません。")
