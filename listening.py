@@ -1607,23 +1607,8 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
             try:
                 g_exam, g_q1, g_q2 = group_12_markers_robust(markers)
 
+                # 1. IDブロックの切り出し・読み取りを最優先で実行
                 bin_exam, color_exam = warp_block(g_exam, 600, 1600)
-                bin_q1, color_q1 = warp_block(g_q1, 950, 1600)
-                if max_q >= 26:
-                    bin_q2, color_q2 = warp_block(g_q2, 950, 1600)
-                else:
-                    bin_q2, color_q2 = None, None
-
-                # 3ブロック切り出し完了後、元画像・グレースケール画像を即座に解放
-                if oriented_img is not None:
-                    del oriented_img
-                    oriented_img = None
-                if image is not None:
-                    del image
-                    image = None
-                if gray is not None:
-                    del gray
-                    gray = None
 
                 digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
                 parsed_digits = []
@@ -1665,6 +1650,34 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                 img_exam_bytes = encode_debug_jpeg(color_exam, max_dim=500, quality=60)
                 del bin_exam, color_exam
 
+                # 2. 読み取った TEST ID から登録済み問題数を自動認識し、上限を動的に切り替え
+                if is_test_id_registered(recognized_test_id):
+                    t_cfg = load_test_config(recognized_test_id)
+                    reg_max_q = int(t_cfg.get("max_questions", max_q))
+                    effective_max_q = max(1, min(reg_max_q, int(max_q)))
+                    logs.append(f"登録済みテストID（{recognized_test_id}）を検出 -> 読み取り上限を {effective_max_q} 問に設定しました。")
+                else:
+                    effective_max_q = int(max_q)
+                    logs.append(f"未登録のテストID（{recognized_test_id}）のため、予備として最大 {effective_max_q} 問まで読み取ります。")
+
+                # 3. 必要な解答ブロックのみ切り出し（25問以下なら右ブロック自体をスキップ）
+                bin_q1, color_q1 = warp_block(g_q1, 950, 1600)
+                if effective_max_q >= 26:
+                    bin_q2, color_q2 = warp_block(g_q2, 950, 1600)
+                else:
+                    bin_q2, color_q2 = None, None
+
+                # ブロック切り出し完了後、元画像・グレースケール画像を即座に解放
+                if oriented_img is not None:
+                    del oriented_img
+                    oriented_img = None
+                if image is not None:
+                    del image
+                    image = None
+                if gray is not None:
+                    del gray
+                    gray = None
+
                 def parse_q_range(bin_img, color_img, start_q_idx):
                     qw, qh = bin_img.shape[1], bin_img.shape[0]
 
@@ -1686,7 +1699,7 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
 
                     for i in range(25):
                         q_num = start_q_idx + i
-                        if q_num > max_q:
+                        if q_num > effective_max_q:
                             break
                         q_key = f'Q{q_num}'
 
