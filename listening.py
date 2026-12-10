@@ -2657,20 +2657,47 @@ elif mode == "教員用":
                 for i in range(1, max_q + 1):
                     q = f'Q{i}'
                     corr_col = f'{q}_正誤'
+                    wrong_mask = None
                     if corr_col in sub_df.columns:
-                        acc_val = pd.to_numeric(sub_df[corr_col], errors='coerce').mean() * 100
+                        corr_series = pd.to_numeric(sub_df[corr_col], errors='coerce')
+                        acc_val = corr_series.mean() * 100
+                        wrong_mask = (corr_series == 0)
                     elif q in sub_df.columns:
-                        c_ans = str(ans_key.get(q, ""))
-                        u_ser = sub_df[q].astype(str).str.strip()
+                        c_ans = str(ans_key.get(q, "")).strip()
+                        u_ser = sub_df[q].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
                         acc_val = (u_ser == c_ans).mean() * 100
+                        wrong_mask = (u_ser != c_ans)
                     else:
                         continue
                     if pd.isna(acc_val):
                         continue
+
+                    # 不正解者の解答から最多の誤答番号を抽出
+                    most_common_wrong = "-"
+                    if q in sub_df.columns and wrong_mask is not None:
+                        wrong_raw = (
+                            sub_df.loc[wrong_mask, q]
+                            .dropna()
+                            .astype(str)
+                            .str.strip()
+                            .str.replace(r'\.0$', '', regex=True)
+                        )
+                        valid_wrong = wrong_raw[~wrong_raw.isin(['', '-', '0', 'nan', 'None', 'NaN'])]
+                        if not valid_wrong.empty:
+                            vc = valid_wrong.value_counts()
+                            max_cnt = vc.max()
+                            top_nums = sorted(
+                                vc[vc == max_cnt].index.tolist(),
+                                key=lambda x: int(x) if x.isdigit() else 999
+                            )
+                            most_common_wrong = ", ".join(top_nums)
+                        elif not wrong_raw.empty:
+                            most_common_wrong = "未解答"
+
                     q_stats.append({
-                        '問題': q,
-                        '正解': str(ans_key.get(q, "-")),
+                        '問題番号': q,
                         '正答率': f"{float(acc_val):.1f}%",
+                        '最多の誤答': most_common_wrong,
                         '_acc_num': float(acc_val),
                         '_q_num': i
                     })
@@ -2678,9 +2705,9 @@ elif mode == "教員用":
                 return [
                     {
                         '順位': f"{rank_idx + 1}位",
-                        '問題': item['問題'],
-                        '正解': item['正解'],
-                        '正答率': item['正答率']
+                        '問題番号': item['問題番号'],
+                        '正答率': item['正答率'],
+                        '最多の誤答': item['最多の誤答']
                     }
                     for rank_idx, item in enumerate(q_stats[:5])
                 ]
@@ -2707,9 +2734,9 @@ elif mode == "教員用":
                                     hide_index=True,
                                     column_config={
                                         "順位": st.column_config.TextColumn("順位", width="small"),
-                                        "問題": st.column_config.TextColumn("問題", width="small"),
-                                        "正解": st.column_config.TextColumn("正解", width="small"),
+                                        "問題番号": st.column_config.TextColumn("問題番号", width="small"),
                                         "正答率": st.column_config.TextColumn("正答率", width="small"),
+                                        "最多の誤答": st.column_config.TextColumn("最多の誤答", width="small"),
                                     }
                                 )
                             else:
