@@ -212,7 +212,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 return Boolean(targetWin._isTimedOut && !targetWin._adminExempt);
             }}
 
-            // 1. WebSocketの生成・既存インスタンスの通信を監視し、タイムアウト後に完全遮断する
             if (!targetWin._wsHooked && targetWin.WebSocket) {{
                 targetWin._wsHooked = true;
                 targetWin._activeSockets = targetWin._activeSockets || new Set();
@@ -228,7 +227,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     }} catch (e) {{}}
                 }}
 
-                // ページ初期ロード時に既に確立済みのWebSocketもsend経由で捕捉する
                 const origWsSend = OrigWebSocket.prototype.send;
                 OrigWebSocket.prototype.send = function(data) {{
                     if (isBlocked()) {{
@@ -254,7 +252,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 targetWin.WebSocket.CLOSED = OrigWebSocket.CLOSED;
             }}
 
-            // 2. fetch通信（/_stcore/health や /_stcore/host-config の自動再接続ポーリング）を完全遮断する
             if (!targetWin._fetchHooked && targetWin.fetch) {{
                 targetWin._fetchHooked = true;
                 targetWin._activeFetchControllers = targetWin._activeFetchControllers || new Set();
@@ -285,7 +282,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 }};
             }}
 
-            // 3. XMLHttpRequest通信も完全遮断する
             if (!targetWin._xhrHooked && targetWin.XMLHttpRequest) {{
                 targetWin._xhrHooked = true;
                 targetWin._activeXhrs = targetWin._activeXhrs || new Set();
@@ -316,7 +312,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 }};
             }}
 
-            // 4. navigator.sendBeacon も遮断する
             if (!targetWin._beaconHooked && targetWin.navigator && typeof targetWin.navigator.sendBeacon === "function") {{
                 targetWin._beaconHooked = true;
                 const origSendBeacon = targetWin.navigator.sendBeacon.bind(targetWin.navigator);
@@ -337,7 +332,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     targetWin._watchdogInterval = null;
                 }}
 
-                // 実行中のすべてのfetchを即座にabort
                 if (targetWin._activeFetchControllers) {{
                     targetWin._activeFetchControllers.forEach(function(ctrl) {{
                         try {{ ctrl.abort(); }} catch (e) {{}}
@@ -345,7 +339,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     targetWin._activeFetchControllers.clear();
                 }}
 
-                // 実行中のすべてのXHRを即座にabort
                 if (targetWin._activeXhrs) {{
                     targetWin._activeXhrs.forEach(function(xhr) {{
                         try {{ xhr.abort(); }} catch (e) {{}}
@@ -353,7 +346,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                     targetWin._activeXhrs.clear();
                 }}
 
-                // 開いているすべてのWebSocketを閉じてCloud Runへの通信を即座に終了する
                 if (targetWin._activeSockets) {{
                     targetWin._activeSockets.forEach(function(ws) {{
                         try {{ ws.close(1000, "Timeout"); }} catch (e) {{}}
@@ -396,7 +388,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
 </body>
 </html>`;
 
-                // document.open()でStreamlitのJS実行環境と残存通信をブラウザレベルで完全に破棄する
                 try {{
                     targetDoc.open();
                     targetDoc.write(offlineHtml);
@@ -441,7 +432,6 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 targetWin._sessionStartTime = Date.now();
                 targetWin._lastActivityTime = Date.now();
 
-                // scrollはスマホのバー伸縮等で誤発火するため除外し、実際のユーザー操作のみ検知
                 ['mousedown', 'touchstart', 'keydown', 'click', 'input', 'change'].forEach(evt => {{
                     targetDoc.addEventListener(evt, recordActivity, {{ passive: true, capture: true }});
                 }});
@@ -472,13 +462,11 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
                 targetWin._watchdogInterval = targetWin.setInterval(checkTimeouts, 2000);
             }}
 
-            // 5. Windowsタブレット・スマホからの画像アップロード時にブラウザ側で自動軽量化（リサイズ）する
-            // 保存済みファイルの選択・カメラ撮影のいずれでも <input type="file"> の change を捕捉して実行
             if (!targetWin._imgResizeHooked) {{
                 targetWin._imgResizeHooked = true;
                 const MAX_EDGE = 2200;
                 const JPEG_QUALITY = 0.85;
-                const SKIP_UNDER_BYTES = 450 * 1024; // 450KB以下かつ規定サイズ以内はそのまま送信
+                const SKIP_UNDER_BYTES = 450 * 1024;
 
                 function showResizeToast(targetInput, origBytes, newBytes) {{
                     try {{
@@ -711,6 +699,9 @@ def save_gemini_key(api_key):
 def load_global_config():
     return load_json_file(CONFIG_FILE, {"max_questions": 50, "num_options": 9})
 
+def save_global_config(max_q, num_opts):
+    save_json_file(CONFIG_FILE, {"max_questions": int(max_q), "num_options": int(num_opts)})
+
 def load_test_config(test_id):
     data = load_json_file(TEST_CONFIG_FILE, {})
     t_key = str(test_id).zfill(2)
@@ -932,20 +923,34 @@ def get_registered_test_ids():
     return sorted([k for k, v in ans_all.items() if isinstance(v, dict) and len(v) > 0])
 
 def check_duplicate_submission(test_id, student_id):
-    df_existing = safe_read_csv(DATA_FILE)
-    if df_existing.empty or 'TEST ID' not in df_existing.columns or 'STUDENT ID' not in df_existing.columns:
-        return False
     t_norm = str(test_id).strip().zfill(2)
     s_norm = str(student_id).strip().zfill(4)
-    t_col = df_existing['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
-    s_col = df_existing['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
-    return bool(((t_col == t_norm) & (s_col == s_norm)).any())
+    prefix = f"res_{t_norm}_{s_norm}_"
+    if os.path.exists(RESULTS_DIR):
+        for fname in os.listdir(RESULTS_DIR):
+            if fname.startswith(prefix) and fname.endswith(".csv"):
+                return True
+    if os.path.exists(DATA_FILE):
+        df_existing = _read_single_csv_file(DATA_FILE)
+        if not df_existing.empty and 'TEST ID' in df_existing.columns and 'STUDENT ID' in df_existing.columns:
+            t_col = df_existing['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
+            s_col = df_existing['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
+            return bool(((t_col == t_norm) & (s_col == s_norm)).any())
+    return False
+
+def clear_step2_input_state():
+    for k in ("step2_test_id_input", "step2_student_id_input", "_student_form_submitted"):
+        st.session_state.pop(k, None)
+
+def _on_student_form_submit():
+    st.session_state["_student_form_submitted"] = True
 
 def clear_image_session_cache():
     for k in ["img_exam", "img_q1", "img_q2"]:
         if k in st.session_state:
             st.session_state[k] = None
     st.session_state["uploader_nonce"] = st.session_state.get("uploader_nonce", 0) + 1
+    clear_step2_input_state()
     for i in range(1, 51):
         for prefix in ("manual_ans_Q", "manual_radio_Q"):
             mk = f"{prefix}{i}"
@@ -1130,7 +1135,7 @@ def _read_all_results_uncached():
         return pd.DataFrame()
     return pd.concat(dfs, ignore_index=True)
 
-@st.cache_data(ttl=5, show_spinner=False)
+@st.cache_data(ttl=15, show_spinner=False)
 def safe_read_csv_cached():
     return _read_all_results_uncached()
 
@@ -1158,7 +1163,6 @@ def save_test_result_to_csv(row_data, overwrite=False):
         s_norm = str(row_data.get('STUDENT ID', '')).strip().replace('.0', '').zfill(4)
         _remove_matching_student_records(t_norm, s_norm)
     _write_individual_result_file(row_data)
-    clear_results_read_cache()
 
 def delete_rows_from_csv(record_uids_to_delete):
     legacy_indices = []
@@ -1290,6 +1294,7 @@ def import_student_results_file(uploaded_file, replace_existing=False):
             for _, r in df_in.iterrows():
                 _write_individual_result_file(r.to_dict())
                 added_count += 1
+            clear_results_read_cache()
             return True, f"✅ TEST ID [{', '.join(target_tids)}] の成績データを {added_count} 件で入れ替え（復元）しました！"
         else:
             df_existing = safe_read_csv(DATA_FILE)
@@ -1311,6 +1316,7 @@ def import_student_results_file(uploaded_file, replace_existing=False):
                     existing_keys.add(key)
                     added_count += 1
 
+            clear_results_read_cache()
             msg = f"✅ {added_count} 件の生徒成績データを読み込みました！"
             if skipped_count > 0:
                 msg += f"（重複していた {skipped_count} 件はスキップしました）"
@@ -1364,11 +1370,9 @@ def _select_valid_12_grid(candidates, img_w, img_h):
     top_med_y = float(np.median([p[1] for p in top_band]))
     bot_med_y = float(np.median([p[1] for p in bot_band]))
 
-    # 中央値Yに近い候補を最大6個ずつ抽出
     top_sel = sorted(sorted(top_band, key=lambda p: abs(p[1] - top_med_y))[:6], key=lambda p: p[0])
     bot_sel = sorted(sorted(bot_band, key=lambda p: abs(p[1] - bot_med_y))[:6], key=lambda p: p[0])
 
-    # 10〜11個しか見つからない場合、上下ペアのX座標から欠けた1〜2個を幾何補完する
     if len(top_sel) < 6 or len(bot_sel) < 6:
         if len(top_sel) == 6 and len(bot_sel) >= 4:
             rebuilt_bot = []
@@ -1553,7 +1557,6 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
         else:
             pil_img = Image.open(image_source)
 
-        # アスペクト比を維持したまま長辺2400px以内に正規化（縦向き撮影・タブレット撮影の歪み防止）
         max_norm_edge = 2400
         try:
             pil_img.draft("RGB", (max_norm_edge, max_norm_edge))
@@ -1587,15 +1590,12 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
             warped_g = cv2.warpPerspective(gray, M, (target_w, target_h))
             warped_c = cv2.warpPerspective(oriented_img, M, (target_w, target_h))
 
-            # 1. モルフォロジー演算（クロージング）＋大きめガウシアンブラーでマーク・枠線を除いた背景明るさマップを生成
             morph_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
             bg_closed = cv2.morphologyEx(warped_g, cv2.MORPH_CLOSE, morph_kernel)
             bg = cv2.GaussianBlur(bg_closed, (71, 71), 0)
 
-            # 2. 背景除算によるシェーディング補正（下半分の影・照明ムラを除去して紙面の白さを均一化）
             norm_g = cv2.divide(warped_g, bg, scale=255)
 
-            # 3. 大津の二値化閾値に上限キャップ（最大195）を設け、未マークの枠線や印刷数字が黒く潰れるのを防止
             otsu_thresh, _ = cv2.threshold(norm_g, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
             safe_thresh = min(float(otsu_thresh), 195.0)
             _, bin_out = cv2.threshold(norm_g, safe_thresh, 255, cv2.THRESH_BINARY_INV)
@@ -1607,7 +1607,6 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
             try:
                 g_exam, g_q1, g_q2 = group_12_markers_robust(markers)
 
-                # 1. IDブロックの切り出し・読み取りを最優先で実行
                 bin_exam, color_exam = warp_block(g_exam, 600, 1600)
 
                 digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
@@ -1650,7 +1649,6 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                 img_exam_bytes = encode_debug_jpeg(color_exam, max_dim=500, quality=60)
                 del bin_exam, color_exam
 
-                # 2. 読み取った TEST ID から登録済み問題数を自動認識し、上限を動的に切り替え
                 if is_test_id_registered(recognized_test_id):
                     t_cfg = load_test_config(recognized_test_id)
                     reg_max_q = int(t_cfg.get("max_questions", max_q))
@@ -1660,14 +1658,12 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                     effective_max_q = int(max_q)
                     logs.append(f"未登録のテストID（{recognized_test_id}）のため、予備として最大 {effective_max_q} 問まで読み取ります。")
 
-                # 3. 必要な解答ブロックのみ切り出し（25問以下なら右ブロック自体をスキップ）
                 bin_q1, color_q1 = warp_block(g_q1, 950, 1600)
                 if effective_max_q >= 26:
                     bin_q2, color_q2 = warp_block(g_q2, 950, 1600)
                 else:
                     bin_q2, color_q2 = None, None
 
-                # ブロック切り出し完了後、元画像・グレースケール画像を即座に解放
                 if oriented_img is not None:
                     del oriented_img
                     oriented_img = None
@@ -1687,15 +1683,13 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
                     row_h = (qh - 70.0) / 25.0
                     y_offset = 35.0
 
-                    # サンプリング領域（ROI）を枠の内側中心部に絞り込み、座標ズレによる枠線・隣接行の拾い込みを防止
                     roi_half_w = col_w * 0.13
                     roi_half_h = row_h * 0.16
 
-                    # 黒画素率（0.0〜1.0）ベースの行内相対判定しきい値
-                    MIN_FILL_RATIO = 0.34        # 34%未満は未マーク
-                    DUP_SECOND_MIN_RATIO = 0.38  # 2位が38%以上の濃さで塗られている場合のみ重複候補とする
-                    DUP_DIFF_MAX = 0.18          # 1位と2位の塗りつぶし率の差が18%未満なら重複疑い
-                    DUP_RELATIVE_RATIO = 0.65    # 2位が1位の65%以上の濃さなら重複疑い
+                    MIN_FILL_RATIO = 0.34
+                    DUP_SECOND_MIN_RATIO = 0.38
+                    DUP_DIFF_MAX = 0.18
+                    DUP_RELATIVE_RATIO = 0.65
 
                     for i in range(25):
                         q_num = start_q_idx + i
@@ -1777,8 +1771,7 @@ def analyze_mark_sheet(image_source, max_q=50, num_opts=9):
         del pil_img, image, oriented_img, gray
         gc.collect()
 
-    return recognized_test_id, recognized_exam_id, recognized_answers, \
-           img_exam_bytes, img_q1_bytes, img_q2_bytes, logs
+    return recognized_test_id, recognized_exam_id, recognized_answers,            img_exam_bytes, img_q1_bytes, img_q2_bytes, logs
 
 # ---------------------------------------------------------
 # 模範解答 AI自動読み取り関数
@@ -1951,6 +1944,7 @@ if mode == "生徒用":
                         test_id, exam_id, answers, img_exam, img_q1, img_q2, logs = future.result(timeout=MAX_QUEUE_WAIT_SEC + 5.0)
 
                     queue_notice.empty()
+                    clear_step2_input_state()
                     st.session_state.manual_entry_mode = False
                     st.session_state.recognized_test_id = test_id
                     st.session_state.recognized_exam_id = exam_id
@@ -1984,286 +1978,311 @@ if mode == "生徒用":
                 st.rerun()
 
         elif st.session_state.step == 2:
-            is_manual = st.session_state.get("manual_entry_mode", False)
-            st.subheader("STEP 2: 解答の入力・確認・修正" if is_manual else "STEP 2: 読み取り結果の確認・修正")
-            
-            back_btn_label = "⬅️ 最初の画面に戻る" if is_manual else "🔄 再撮影（撮り直す）"
-            col_top_btn1, col_top_btn2 = st.columns([1, 2])
-            with col_top_btn1:
-                if st.button(back_btn_label, type="secondary", use_container_width=True):
+            raw_tid_state = st.session_state.get("recognized_test_id", "")
+            raw_sid_state = st.session_state.get("recognized_exam_id", "")
+            raw_test_id = raw_tid_state.zfill(2) if raw_tid_state else ""
+            raw_student_id = raw_sid_state.zfill(4) if raw_sid_state else ""
+
+            # フォーム送信を検知した場合、STEP 2 の画面描画をスキップして採点・保存を先行実行
+            if st.session_state.pop("_student_form_submitted", False):
+                sub_tid_raw = st.session_state.get("step2_test_id_input", raw_test_id)
+                sub_sid_raw = st.session_state.get("step2_student_id_input", raw_student_id)
+                sub_clean_tid = to_halfwidth_str(sub_tid_raw)
+                sub_norm_tid = sub_clean_tid.zfill(2) if sub_clean_tid.isdigit() else sub_clean_tid
+                sub_clean_sid = to_halfwidth_str(sub_sid_raw)
+                sub_norm_sid = sub_clean_sid.zfill(4) if sub_clean_sid.isdigit() else sub_clean_sid
+
+                sub_tid_ok = (
+                    sub_clean_tid.isdigit()
+                    and len(sub_clean_tid) <= 2
+                    and is_test_id_registered(sub_norm_tid)
+                )
+                sub_sid_ok = (
+                    sub_clean_sid.isdigit()
+                    and len(sub_clean_sid) == 4
+                    and (3101 <= int(sub_clean_sid) <= 3645)
+                )
+                sub_valid_ids = sub_tid_ok and sub_sid_ok
+                sub_is_dup = check_duplicate_submission(sub_norm_tid, sub_norm_sid) if sub_valid_ids else False
+                sub_confirm_ow = bool(st.session_state.get(f"overwrite_chk_{sub_norm_tid}_{sub_norm_sid}", False))
+
+                if sub_valid_ids and (not sub_is_dup or sub_confirm_ow):
+                    t_cfg_calc = load_test_config(sub_norm_tid)
+                    t_max_q_calc = t_cfg_calc.get("max_questions", MAX_Q)
+
+                    final_answers = {}
+                    for q_num in range(1, t_max_q_calc + 1):
+                        q_key = f'Q{q_num}'
+                        picked = st.session_state.get(f"manual_radio_{q_key}")
+                        if picked is None:
+                            val = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
+                        elif picked == "未":
+                            val = "未マーク/無効"
+                        elif picked == "重複":
+                            val = "重複マーク"
+                        else:
+                            val = int(picked)
+                        st.session_state.recognized_answers[q_key] = val
+                        final_answers[q_key] = val
+
+                    st.session_state.final_test_id = sub_norm_tid
+                    st.session_state.final_student_id = sub_norm_sid
+                    st.session_state.final_answers = final_answers
+
+                    t_id = st.session_state.final_test_id
+                    s_id = st.session_state.final_student_id
+
+                    ans_key_calc = load_answer_key(t_id, t_max_q_calc)
+                    pts_key_calc = load_points_key(t_id, t_max_q_calc)
+                    spec_rules_calc = load_special_rules(t_id)
+                    sections_config = load_sections_config(t_id)
+
+                    spec_q_map = {}
+                    for r in spec_rules_calc:
+                        for q_num in get_rule_question_numbers(r):
+                            spec_q_map[f'Q{q_num}'] = r
+
+                    rule_res = []
+                    spec_q_correctness = {}
+                    for r in spec_rules_calc:
+                        earned_pts, all_c, q_corr_map = evaluate_special_rule(r, final_answers, ans_key_calc)
+                        rule_res.append({"rule": r, "is_achieved": all_c, "earned": earned_pts})
+                        spec_q_correctness.update(q_corr_map)
+
+                    t_score = 0
+                    res_list = []
+                    question_scores = {}
+                    row_d = {
+                        '日時': get_jst_now_str(),
+                        'TEST ID': t_id,
+                        'STUDENT ID': s_id
+                    }
+
+                    for i in range(1, t_max_q_calc + 1):
+                        q = f'Q{i}'
+                        u_a = final_answers.get(q)
+                        c_a = ans_key_calc.get(q)
+                        pts = pts_key_calc.get(q, 2)
+
+                        if q in spec_q_map:
+                            is_c = spec_q_correctness.get(q, (u_a == c_a))
+                            sc = 0
+                        else:
+                            is_c = (u_a == c_a)
+                            sc = pts if is_c else 0
+
+                        status = "〇" if is_c else "✕"
+
+                        t_score += sc
+                        question_scores[q] = sc
+                        res_list.append({'問題': q, 'あなたのマーク': u_a, '正解': c_a, '判定': status, '獲得点数': int(sc)})
+                        row_d[q] = u_a
+                        row_d[f'{q}_正誤'] = 1 if is_c else 0
+
+                    for rr in rule_res:
+                        t_score += rr["earned"]
+
+                    row_d['合計点'] = int(t_score)
+
+                    section_summary = []
+                    if sections_config:
+                        for sec in sections_config:
+                            s_name = sec.get("name", "大問")
+                            s_start = sec.get("start", 1)
+                            s_end = sec.get("end", 1)
+
+                            sec_score = 0
+                            sec_max_pts = 0
+
+                            for q_num in range(s_start, s_end + 1):
+                                q_k = f'Q{q_num}'
+                                sec_score += question_scores.get(q_k, 0)
+                                if q_k not in spec_q_map:
+                                    sec_max_pts += pts_key_calc.get(q_k, 2)
+
+                            for rr in rule_res:
+                                r = rr["rule"]
+                                r_qs = get_rule_question_numbers(r)
+                                if r_qs:
+                                    r_s, r_e = min(r_qs), max(r_qs)
+                                    if r_s >= s_start and r_e <= s_end:
+                                        sec_max_pts += get_rule_max_points(r)
+                                        sec_score += rr["earned"]
+
+                            sec_rate = round((sec_score / sec_max_pts * 100), 1) if sec_max_pts > 0 else 0.0
+
+                            section_summary.append({
+                                "name": s_name,
+                                "range": f"問{s_start}〜問{s_end}",
+                                "score": sec_score,
+                                "max_score": sec_max_pts,
+                                "rate": sec_rate
+                            })
+
+                    save_test_result_to_csv(row_d, overwrite=sub_is_dup)
+                    clear_image_session_cache()
+                    st.session_state.manual_entry_mode = False
+
+                    st.session_state.result_total_score = int(t_score)
+                    st.session_state.results_list = res_list
+                    st.session_state.section_summary = section_summary
+                    st.session_state.show_balloons = True
+                    st.session_state.step = 3
+
+            # 採点未完了（通常表示またはバリデーション未通過）の場合のみ STEP 2 を描画
+            if st.session_state.step == 2:
+                is_manual = st.session_state.get("manual_entry_mode", False)
+                st.subheader("STEP 2: 解答の入力・確認・修正" if is_manual else "STEP 2: 読み取り結果の確認・修正")
+                
+                back_btn_label = "⬅️ 最初の画面に戻る" if is_manual else "🔄 再撮影（撮り直す）"
+                col_top_btn1, col_top_btn2 = st.columns([1, 2])
+                with col_top_btn1:
+                    if st.button(back_btn_label, type="secondary", use_container_width=True):
+                        clear_image_session_cache()
+                        st.session_state.manual_entry_mode = False
+                        st.session_state.step = 1
+                        st.rerun()
+
+                if is_manual:
+                    st.info(f"✍️ 下の「TEST ID」と「STUDENT ID」を直接入力し、各問の番号（`1`〜`{NUM_OPTS}`）をタップして選択してください（未解答は「未」のままにします）。")
+                else:
+                    st.info(f"📱 「TEST ID」「STUDENT ID」に誤りがあれば直接入力で修正し、解答は間違いのある問題だけ正しい番号（`1`〜`{NUM_OPTS}`）をタップして直してください。")
+                    with st.expander("🔍 デバッグ画像（タップして検出範囲と読み取り位置を確認）", expanded=False):
+                        for l in st.session_state.get("logs", []): st.info(l)
+                        c1, c2, c3 = st.columns([1, 1.5, 1.5])
+                        with c1:
+                            st.caption("【TEST ID & STUDENT ID】")
+                            if st.session_state.img_exam is not None: st.image(st.session_state.img_exam, use_container_width=True)
+                        with c2:
+                            st.caption("【問 1 〜 25】")
+                            if st.session_state.img_q1 is not None: st.image(st.session_state.img_q1, use_container_width=True)
+                        with c3:
+                            st.caption("【問 26 〜 50】")
+                            if st.session_state.img_q2 is not None: st.image(st.session_state.img_q2, use_container_width=True)
+
+                c_id1, c_id2 = st.columns(2)
+                with c_id1:
+                    test_id_val = st.text_input("TEST ID (2桁 例: 01)", value=raw_test_id, key="step2_test_id_input")
+                with c_id2:
+                    student_id_val = st.text_input("STUDENT ID (年・組・番・号: 3101〜3645)", value=raw_student_id, key="step2_student_id_input")
+
+                clean_tid = to_halfwidth_str(test_id_val)
+                norm_tid = clean_tid.zfill(2) if clean_tid.isdigit() else clean_tid
+                clean_sid = to_halfwidth_str(student_id_val)
+                norm_sid = clean_sid.zfill(4) if clean_sid.isdigit() else clean_sid
+
+                validation_errors = []
+
+                registered_tids = get_registered_test_ids()
+                if not clean_tid.isdigit() or len(clean_tid) > 2:
+                    validation_errors.append(
+                        f"❌ **TEST ID エラー**: 「{test_id_val}」は正しくありません。2桁の半角数字（例: 01）を入力してください。"
+                    )
+                elif not is_test_id_registered(norm_tid):
+                    hint_str = f"（現在登録済みの TEST ID: {', '.join(registered_tids)}）" if registered_tids else "（現在登録済みの TEST ID はありません）"
+                    validation_errors.append(
+                        f"❌ **未登録の TEST ID**: TEST ID「**{norm_tid}**」には解答が登録されていません。上の「TEST ID (2桁)」欄に正しい番号を入力してください。{hint_str}"
+                    )
+
+                if not clean_sid.isdigit() or len(clean_sid) != 4:
+                    validation_errors.append(
+                        f"❌ **STUDENT ID エラー**: 「{student_id_val}」は4桁の半角数字ではありません。**3101〜3645** の範囲で入力してください。"
+                    )
+                else:
+                    sid_num = int(clean_sid)
+                    if sid_num < 3101 or sid_num > 3645:
+                        validation_errors.append(
+                            f"❌ **STUDENT ID 範囲外エラー**: 「**{clean_sid}**」は有効範囲（**3101〜3645**）を逸脱しています。上の「STUDENT ID」欄に正しい出席番号を入力してください。"
+                        )
+
+                for err_msg in validation_errors:
+                    st.error(err_msg)
+
+                has_valid_ids = (len(validation_errors) == 0)
+                is_duplicate = check_duplicate_submission(norm_tid, norm_sid) if has_valid_ids else False
+                confirm_overwrite = True
+
+                if is_duplicate:
+                    st.warning(f"⚠️ **TEST ID: {norm_tid} / STUDENT ID: {norm_sid}** は既に採点結果が保存されています。上書きしますか？")
+                    confirm_overwrite = st.checkbox(
+                        "はい、既に保存されている採点結果を上書きします",
+                        value=False,
+                        key=f"overwrite_chk_{norm_tid}_{norm_sid}"
+                    )
+
+                t_cfg = load_test_config(norm_tid)
+                current_test_max_q = t_cfg.get("max_questions", MAX_Q)
+
+                st.markdown("---")
+                has_dup = any(
+                    st.session_state.recognized_answers.get(f'Q{i}') == "重複マーク"
+                    for i in range(1, current_test_max_q + 1)
+                )
+                has_zero = any(
+                    st.session_state.recognized_answers.get(f'Q{i}') == 0
+                    for i in range(1, current_test_max_q + 1)
+                )
+                radio_options = ([0] if has_zero else []) + list(range(1, NUM_OPTS + 1)) + ["未"] + (["重複"] if has_dup else [])
+
+                if has_dup:
+                    st.warning("⚠️ 「重複マーク」と読み取られた問題があります（選択肢が「重複」になっています）。正しい番号をタップして直してください。")
+
+                can_submit_pre = has_valid_ids and (not is_duplicate or confirm_overwrite)
+                if not has_valid_ids:
+                    st.info("👆 上部のエラー（TEST ID または STUDENT ID）を正しく修正すると確定ボタンが押せるようになります。")
+                elif is_duplicate and not confirm_overwrite:
+                    st.info("👆 上書き保存する場合は、上の「はい、既に保存されている採点結果を上書きします」にチェックを入れてください。")
+
+                form_key_student = f"student_ans_form_{norm_tid}_{current_test_max_q}_{is_manual}"
+                with st.form(key=form_key_student):
+                    def render_student_radio_row(q_num):
+                        q_key = f'Q{q_num}'
+                        curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
+                        if curr == "重複マーク" and "重複" in radio_options:
+                            default_idx = radio_options.index("重複")
+                        elif curr in radio_options:
+                            default_idx = radio_options.index(curr)
+                        else:
+                            default_idx = radio_options.index("未")
+
+                        q_c1, q_c2 = st.columns([0.42, 5.58], gap="small")
+                        q_c1.markdown(f'<div class="q-label-compact">問{q_num}</div>', unsafe_allow_html=True)
+                        q_c2.radio(
+                            f"問{q_num}",
+                            options=radio_options,
+                            index=default_idx,
+                            horizontal=True,
+                            key=f"manual_radio_{q_key}",
+                            label_visibility="collapsed"
+                        )
+
+                    st.markdown("##### 📝 解答欄 (問1 〜 問25)")
+                    for i in range(1, min(26, current_test_max_q + 1)):
+                        render_student_radio_row(i)
+
+                    if current_test_max_q >= 26:
+                        st.markdown("---")
+                        st.markdown(f"##### 📝 解答欄 (問26 〜 問{current_test_max_q})")
+                        for i in range(26, current_test_max_q + 1):
+                            render_student_radio_row(i)
+
+                    st.markdown("---")
+                    st.form_submit_button(
+                        "この内容で確定して採点する ▶",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=not can_submit_pre,
+                        on_click=_on_student_form_submit
+                    )
+
+                if st.button(back_btn_label, key="btn_re_take", use_container_width=True):
                     clear_image_session_cache()
                     st.session_state.manual_entry_mode = False
                     st.session_state.step = 1
                     st.rerun()
 
-            if is_manual:
-                st.info(f"✍️ 下の「TEST ID」と「STUDENT ID」を直接入力し、各問の番号（`1`〜`{NUM_OPTS}`）をタップして選択してください（未解答は「未」のままにします）。")
-            else:
-                st.info(f"📱 「TEST ID」「STUDENT ID」に誤りがあれば直接入力で修正し、解答は間違いのある問題だけ正しい番号（`1`〜`{NUM_OPTS}`）をタップして直してください。")
-                with st.expander("🔍 デバッグ画像（タップして検出範囲と読み取り位置を確認）", expanded=False):
-                    for l in st.session_state.get("logs", []): st.info(l)
-                    c1, c2, c3 = st.columns([1, 1.5, 1.5])
-                    with c1:
-                        st.caption("【TEST ID & STUDENT ID】")
-                        if st.session_state.img_exam is not None: st.image(st.session_state.img_exam, use_container_width=True)
-                    with c2:
-                        st.caption("【問 1 〜 25】")
-                        if st.session_state.img_q1 is not None: st.image(st.session_state.img_q1, use_container_width=True)
-                    with c3:
-                        st.caption("【問 26 〜 50】")
-                        if st.session_state.img_q2 is not None: st.image(st.session_state.img_q2, use_container_width=True)
-
-            raw_tid_state = st.session_state.get("recognized_test_id", "")
-            raw_sid_state = st.session_state.get("recognized_exam_id", "")
-            raw_test_id = raw_tid_state.zfill(2) if raw_tid_state else ""
-            raw_student_id = raw_sid_state.zfill(4) if raw_sid_state else ""
-            
-            c_id1, c_id2 = st.columns(2)
-            with c_id1:
-                test_id_val = st.text_input("TEST ID (2桁 例: 01)", value=raw_test_id)
-            with c_id2:
-                student_id_val = st.text_input("STUDENT ID (年・組・番・号: 3101〜3645)", value=raw_student_id)
-
-            clean_tid = to_halfwidth_str(test_id_val)
-            norm_tid = clean_tid.zfill(2) if clean_tid.isdigit() else clean_tid
-            clean_sid = to_halfwidth_str(student_id_val)
-            norm_sid = clean_sid.zfill(4) if clean_sid.isdigit() else clean_sid
-
-            validation_errors = []
-
-            registered_tids = get_registered_test_ids()
-            if not clean_tid.isdigit() or len(clean_tid) > 2:
-                validation_errors.append(
-                    f"❌ **TEST ID エラー**: 「{test_id_val}」は正しくありません。2桁の半角数字（例: 01）を入力してください。"
-                )
-            elif not is_test_id_registered(norm_tid):
-                hint_str = f"（現在登録済みの TEST ID: {', '.join(registered_tids)}）" if registered_tids else "（現在登録済みの TEST ID はありません）"
-                validation_errors.append(
-                    f"❌ **未登録の TEST ID**: TEST ID「**{norm_tid}**」には解答が登録されていません。上の「TEST ID (2桁)」欄に正しい番号を入力してください。{hint_str}"
-                )
-
-            if not clean_sid.isdigit() or len(clean_sid) != 4:
-                validation_errors.append(
-                    f"❌ **STUDENT ID エラー**: 「{student_id_val}」は4桁の半角数字ではありません。**3101〜3645** の範囲で入力してください。"
-                )
-            else:
-                sid_num = int(clean_sid)
-                if sid_num < 3101 or sid_num > 3645:
-                    validation_errors.append(
-                        f"❌ **STUDENT ID 範囲外エラー**: 「**{clean_sid}**」は有効範囲（**3101〜3645**）を逸脱しています。上の「STUDENT ID」欄に正しい出席番号を入力してください。"
-                    )
-
-            for err_msg in validation_errors:
-                st.error(err_msg)
-
-            has_valid_ids = (len(validation_errors) == 0)
-            is_duplicate = check_duplicate_submission(norm_tid, norm_sid) if has_valid_ids else False
-            confirm_overwrite = True
-
-            if is_duplicate:
-                st.warning(f"⚠️ **TEST ID: {norm_tid} / STUDENT ID: {norm_sid}** は既に採点結果が保存されています。上書きしますか？")
-                confirm_overwrite = st.checkbox(
-                    "はい、既に保存されている採点結果を上書きします",
-                    value=False,
-                    key=f"overwrite_chk_{norm_tid}_{norm_sid}"
-                )
-
-            t_cfg = load_test_config(norm_tid)
-            current_test_max_q = t_cfg.get("max_questions", MAX_Q)
-
-            st.markdown("---")
-            has_dup = any(
-                st.session_state.recognized_answers.get(f'Q{i}') == "重複マーク"
-                for i in range(1, current_test_max_q + 1)
-            )
-            has_zero = any(
-                st.session_state.recognized_answers.get(f'Q{i}') == 0
-                for i in range(1, current_test_max_q + 1)
-            )
-            radio_options = ([0] if has_zero else []) + list(range(1, NUM_OPTS + 1)) + ["未"] + (["重複"] if has_dup else [])
-
-            if has_dup:
-                st.warning("⚠️ 「重複マーク」と読み取られた問題があります（選択肢が「重複」になっています）。正しい番号をタップして直してください。")
-
-            can_submit_pre = has_valid_ids and (not is_duplicate or confirm_overwrite)
-            if not has_valid_ids:
-                st.info("👆 上部のエラー（TEST ID または STUDENT ID）を正しく修正すると確定ボタンが押せるようになります。")
-            elif is_duplicate and not confirm_overwrite:
-                st.info("👆 上書き保存する場合は、上の「はい、既に保存されている採点結果を上書きします」にチェックを入れてください。")
-
-            # 全問確認・修正してから一括送信するフォーム（1問ごとのリロード・通信を防止）
-            form_key_student = f"student_ans_form_{norm_tid}_{current_test_max_q}_{is_manual}"
-            with st.form(key=form_key_student):
-                radio_picked_map = {}
-
-                def render_student_radio_row(q_num):
-                    q_key = f'Q{q_num}'
-                    curr = st.session_state.recognized_answers.get(q_key, "未マーク/無効")
-                    if curr == "重複マーク" and "重複" in radio_options:
-                        default_idx = radio_options.index("重複")
-                    elif curr in radio_options:
-                        default_idx = radio_options.index(curr)
-                    else:
-                        default_idx = radio_options.index("未")
-
-                    q_c1, q_c2 = st.columns([0.42, 5.58], gap="small")
-                    q_c1.markdown(f'<div class="q-label-compact">問{q_num}</div>', unsafe_allow_html=True)
-                    radio_picked_map[q_key] = q_c2.radio(
-                        f"問{q_num}",
-                        options=radio_options,
-                        index=default_idx,
-                        horizontal=True,
-                        key=f"manual_radio_{q_key}",
-                        label_visibility="collapsed"
-                    )
-
-                st.markdown("##### 📝 解答欄 (問1 〜 問25)")
-                for i in range(1, min(26, current_test_max_q + 1)):
-                    render_student_radio_row(i)
-
-                if current_test_max_q >= 26:
-                    st.markdown("---")
-                    st.markdown(f"##### 📝 解答欄 (問26 〜 問{current_test_max_q})")
-                    for i in range(26, current_test_max_q + 1):
-                        render_student_radio_row(i)
-
-                st.markdown("---")
-                submitted_student = st.form_submit_button(
-                    "この内容で確定して採点する ▶",
-                    type="primary",
-                    use_container_width=True,
-                    disabled=not can_submit_pre
-                )
-
-            if st.button(back_btn_label, key="btn_re_take", use_container_width=True):
-                clear_image_session_cache()
-                st.session_state.manual_entry_mode = False
-                st.session_state.step = 1
-                st.rerun()
-
-            if submitted_student:
-                final_answers = {}
-                for q_num in range(1, current_test_max_q + 1):
-                    q_key = f'Q{q_num}'
-                    picked = radio_picked_map.get(q_key, "未")
-                    if picked == "未":
-                        val = "未マーク/無効"
-                    elif picked == "重複":
-                        val = "重複マーク"
-                    else:
-                        val = int(picked)
-                    st.session_state.recognized_answers[q_key] = val
-                    final_answers[q_key] = val
-
-                st.session_state.final_test_id = norm_tid
-                st.session_state.final_student_id = norm_sid
-                st.session_state.final_answers = final_answers
-
-                t_id = st.session_state.final_test_id
-                s_id = st.session_state.final_student_id
-                
-                t_cfg_calc = load_test_config(t_id)
-                t_max_q_calc = t_cfg_calc.get("max_questions", MAX_Q)
-
-                ans_key_calc = load_answer_key(t_id, t_max_q_calc)
-                pts_key_calc = load_points_key(t_id, t_max_q_calc)
-                spec_rules_calc = load_special_rules(t_id)
-                sections_config = load_sections_config(t_id)
-
-                spec_q_map = {}
-                for r in spec_rules_calc:
-                    for q_num in get_rule_question_numbers(r):
-                        spec_q_map[f'Q{q_num}'] = r
-
-                rule_res = []
-                spec_q_correctness = {}
-                for r in spec_rules_calc:
-                    earned_pts, all_c, q_corr_map = evaluate_special_rule(r, final_answers, ans_key_calc)
-                    rule_res.append({"rule": r, "is_achieved": all_c, "earned": earned_pts})
-                    spec_q_correctness.update(q_corr_map)
-
-                t_score = 0
-                res_list = []
-                question_scores = {}
-                row_d = {
-                    '日時': get_jst_now_str(),
-                    'TEST ID': t_id,
-                    'STUDENT ID': s_id
-                }
-
-                for i in range(1, t_max_q_calc + 1):
-                    q = f'Q{i}'
-                    u_a = final_answers.get(q)
-                    c_a = ans_key_calc.get(q)
-                    pts = pts_key_calc.get(q, 2)
-                    
-                    if q in spec_q_map:
-                        is_c = spec_q_correctness.get(q, (u_a == c_a))
-                        sc = 0
-                    else:
-                        is_c = (u_a == c_a)
-                        sc = pts if is_c else 0
-
-                    status = "〇" if is_c else "✕"
-
-                    t_score += sc
-                    question_scores[q] = sc
-                    res_list.append({'問題': q, 'あなたのマーク': u_a, '正解': c_a, '判定': status, '獲得点数': int(sc)})
-                    row_d[q] = u_a
-                    row_d[f'{q}_正誤'] = 1 if is_c else 0
-
-                for rr in rule_res:
-                    t_score += rr["earned"]
-
-                row_d['合計点'] = int(t_score)
-
-                section_summary = []
-                if sections_config:
-                    for sec in sections_config:
-                        s_name = sec.get("name", "大問")
-                        s_start = sec.get("start", 1)
-                        s_end = sec.get("end", 1)
-                        
-                        sec_score = 0
-                        sec_max_pts = 0
-                        
-                        for q_num in range(s_start, s_end + 1):
-                            q_k = f'Q{q_num}'
-                            sec_score += question_scores.get(q_k, 0)
-                            if q_k not in spec_q_map:
-                                sec_max_pts += pts_key_calc.get(q_k, 2)
-                        
-                        for rr in rule_res:
-                            r = rr["rule"]
-                            r_qs = get_rule_question_numbers(r)
-                            if r_qs:
-                                r_s, r_e = min(r_qs), max(r_qs)
-                                if r_s >= s_start and r_e <= s_end:
-                                    sec_max_pts += get_rule_max_points(r)
-                                    sec_score += rr["earned"]
-
-                        sec_rate = round((sec_score / sec_max_pts * 100), 1) if sec_max_pts > 0 else 0.0
-
-                        section_summary.append({
-                            "name": s_name,
-                            "range": f"問{s_start}〜問{s_end}",
-                            "score": sec_score,
-                            "max_score": sec_max_pts,
-                            "rate": sec_rate
-                        })
-
-                save_test_result_to_csv(row_d, overwrite=is_duplicate)
-                clear_image_session_cache()
-                st.session_state.manual_entry_mode = False
-
-                st.session_state.result_total_score = int(t_score)
-                st.session_state.results_list = res_list
-                st.session_state.section_summary = section_summary
-                st.session_state.show_balloons = True
-                st.session_state.step = 3
-                st.rerun()
-
-        elif st.session_state.step == 3:
+        # STEP 2 完了直後に st.rerun() を挟まずそのまま STEP 3 を描画できるよう if で判定
+        if st.session_state.step == 3:
             st.subheader("STEP 3: 採点結果")
             test_id = st.session_state.final_test_id
             student_id = st.session_state.final_student_id
@@ -2412,7 +2431,6 @@ if mode == "生徒用":
         if unique_test_ids:
             df_all['TEST ID'] = df_all['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
 
-            # 2人以上がデータを提出した TEST ID のうち、一番新しい（直近に提出された）回を初期選択にする
             valid_candidates = []
             all_candidates = []
             for tid_cand in unique_test_ids:
@@ -2565,1023 +2583,394 @@ elif mode == "教員用":
         
         ref_t_cfg = load_test_config(selected_test_id)
         ref_total_score = ref_t_cfg.get("total_score", 100)
+        ref_max_q = ref_t_cfg.get("max_questions", MAX_Q)
 
         m1, m2, m3, m4 = st.columns(4)
-        m1.metric("提出枚数", f"{len(df_display)} 枚")
-        m2.metric("全平均点", f"{round(df_display['合計点'].mean(), 1)} 点" if not df_display.empty else "0 点")
-        max_score = int(df_display['合計点'].max()) if not df_display.empty and not pd.isna(df_display['合計点'].max()) else 0
-        m3.metric("最高点", f"{max_score} 点 / {ref_total_score} 点")
-        m4.metric("最低点", f"{int(df_display['合計点'].min())} 点" if not df_display.empty and not pd.isna(df_display['合計点'].min()) else "0 点")
-
-        with st.expander("🧹 誤登録・不要データの検索・削除", expanded=False):
-            st.caption("生徒が別の TEST ID に誤って登録したデータや不要な送信データを、クラス・STUDENT ID・提出日時から探して削除できます。")
-            if not df_display.empty:
-                f_col1, f_col2, f_col3 = st.columns([1.2, 1.3, 1.5])
-                with f_col1:
-                    cls_filter_opt = st.selectbox(
-                        "クラスで絞り込み",
-                        ["全クラス", "31組", "32組", "33組", "34組", "35組", "36組", "その他 (31〜36以外)"],
-                        key=f"cleanup_cls_{selected_test_id}"
-                    )
-                with f_col2:
-                    sid_search_txt = st.text_input(
-                        "STUDENT ID 検索（例: 3215）",
-                        value="",
-                        key=f"cleanup_sid_{selected_test_id}"
-                    ).strip()
-                with f_col3:
-                    cleanup_sort_opt = st.selectbox(
-                        "並べ替え順序",
-                        ["提出日時順（新しい順）", "生徒ID順（昇順）", "低得点順（昇順）", "高得点順（降順）"],
-                        key=f"cleanup_sort_{selected_test_id}"
-                    )
-
-                df_cand = df_display.copy()
-                df_cand['_cls_code'] = df_cand['STUDENT ID'].astype(str).str[:2] if 'STUDENT ID' in df_cand.columns else ""
-
-                if cls_filter_opt != "全クラス":
-                    if cls_filter_opt == "その他 (31〜36以外)":
-                        df_cand = df_cand[~df_cand['_cls_code'].isin(["31", "32", "33", "34", "35", "36"])]
-                    else:
-                        target_c = cls_filter_opt.replace("組", "")
-                        df_cand = df_cand[df_cand['_cls_code'] == target_c]
-
-                if sid_search_txt:
-                    sid_norm_q = to_halfwidth_str(sid_search_txt)
-                    df_cand = df_cand[df_cand['STUDENT ID'].astype(str).str.contains(sid_norm_q, na=False)]
-
-                if cleanup_sort_opt == "提出日時順（新しい順）" and '日時' in df_cand.columns:
-                    df_cand = df_cand.sort_values(by='日時', ascending=False).reset_index(drop=True)
-                elif cleanup_sort_opt == "生徒ID順（昇順）" and 'STUDENT ID' in df_cand.columns:
-                    df_cand = df_cand.sort_values(by=['STUDENT ID', '日時'], ascending=[True, True]).reset_index(drop=True)
-                elif cleanup_sort_opt == "低得点順（昇順）":
-                    df_cand = df_cand.sort_values(by=['合計点', 'STUDENT ID'], ascending=[True, True]).reset_index(drop=True)
-                elif cleanup_sort_opt == "高得点順（降順）":
-                    df_cand = df_cand.sort_values(by=['合計点', 'STUDENT ID'], ascending=[False, True]).reset_index(drop=True)
-
-                if df_cand.empty:
-                    st.info("条件に一致するデータは見つかりませんでした。")
-                else:
-                    st.caption(f"表示件数: **{len(df_cand)} 件**（削除したい行の「削除選択」にチェックを入れて下の削除ボタンを押してください）")
-
-                    sel_all_key = f"cleanup_sel_all_{selected_test_id}"
-                    if sel_all_key not in st.session_state:
-                        st.session_state[sel_all_key] = False
-
-                    cleanup_editor_key = f"cleanup_editor_{selected_test_id}_{cls_filter_opt}_{sid_search_txt}_{cleanup_sort_opt}"
-
-                    b_col1, b_col2, _ = st.columns([1.3, 1.3, 2.4])
-                    with b_col1:
-                        if st.button("☑️ 表示中をすべて選択", key=f"btn_chk_all_{selected_test_id}", use_container_width=True):
-                            st.session_state[sel_all_key] = True
-                            st.session_state.pop(cleanup_editor_key, None)
-                            st.rerun()
-                    with b_col2:
-                        if st.button("⬜ 選択をすべて解除", key=f"btn_unchk_all_{selected_test_id}", use_container_width=True):
-                            st.session_state[sel_all_key] = False
-                            st.session_state.pop(cleanup_editor_key, None)
-                            st.rerun()
-
-                    preview_rows = []
-                    for _, r_cand in df_cand.iterrows():
-                        c_code = str(r_cand.get('_cls_code', ''))
-                        cls_disp = f"{c_code}組" if c_code in ["31", "32", "33", "34", "35", "36"] else "その他"
-                        sample_ans = " / ".join([f"Q{qi}:{r_cand.get(f'Q{qi}', '-')}" for qi in range(1, 6) if f'Q{qi}' in df_cand.columns])
-                        preview_rows.append({
-                            "削除選択": bool(st.session_state[sel_all_key]),
-                            "STUDENT ID": str(r_cand.get("STUDENT ID", "")),
-                            "クラス": cls_disp,
-                            "合計点": int(r_cand["合計点"]) if pd.notna(r_cand["合計点"]) else 0,
-                            "提出日時": str(r_cand.get("日時", "")),
-                            "解答例 (Q1〜Q5)": sample_ans,
-                        })
-
-                    edited_cleanup_df = st.data_editor(
-                        pd.DataFrame(preview_rows),
-                        use_container_width=True,
-                        hide_index=True,
-                        disabled=["STUDENT ID", "クラス", "合計点", "提出日時", "解答例 (Q1〜Q5)"],
-                        column_config={
-                            "削除選択": st.column_config.CheckboxColumn("削除選択", width="small"),
-                            "STUDENT ID": st.column_config.TextColumn("STUDENT ID", width="small"),
-                            "クラス": st.column_config.TextColumn("クラス", width="small"),
-                            "合計点": st.column_config.NumberColumn("合計点", format="%d 点", width="small"),
-                            "提出日時": st.column_config.TextColumn("提出日時", width="medium"),
-                            "解答例 (Q1〜Q5)": st.column_config.TextColumn("解答例 (Q1〜Q5)", width="medium"),
-                        },
-                        key=cleanup_editor_key
-                    )
-
-                    cleanup_mask = edited_cleanup_df["削除選択"] == True
-                    if cleanup_mask.any():
-                        del_n = int(cleanup_mask.sum())
-                        if st.button(f"🗑️ 選択した {del_n} 件の誤登録・不要データを削除する", type="primary", key=f"btn_exec_cleanup_{selected_test_id}"):
-                            uids_cleanup = df_cand.loc[cleanup_mask, "_record_uid"].tolist()
-                            delete_rows_from_csv(uids_cleanup)
-                            clear_results_read_cache()
-                            st.session_state[sel_all_key] = False
-                            st.session_state.pop(cleanup_editor_key, None)
-                            st.success(f"✅ {del_n} 件の不要データを削除しました（平均点・正答率に即時反映されます）。")
-                            st.rerun()
+        m1.metric("提出者数", f"{len(df_display)} 人")
+        m2.metric("平均点", f"{round(df_display['合計点'].mean(), 1)} 点 / {ref_total_score} 点")
+        m3.metric("最高点", f"{int(df_display['合計点'].max())} 点")
+        m4.metric("最低点", f"{int(df_display['合計点'].min())} 点")
 
         st.markdown("---")
-        st.subheader("1. クラス別平均点（STUDENT ID 左2桁: 31〜36）")
-        if 'STUDENT ID' in df_display.columns and not df_display.empty:
-            df_cls = df_display.copy()
-            df_cls['クラスコード'] = df_cls['STUDENT ID'].astype(str).str[:2]
-            target_classes = ["31", "32", "33", "34", "35", "36"]
-            
-            class_rows = []
-            for c_code in target_classes:
-                sub_df = df_cls[df_cls['クラスコード'] == c_code]
-                cnt = len(sub_df)
-                if cnt > 0:
-                    avg_sc = round(sub_df['合計点'].mean(), 1)
-                    max_sc = int(sub_df['合計点'].max()) if not pd.isna(sub_df['合計点'].max()) else 0
-                    min_sc = int(sub_df['合計点'].min()) if not pd.isna(sub_df['合計点'].min()) else 0
-                    class_rows.append({"クラス": f"{c_code}組", "提出人数": f"{cnt} 人", "平均点": f"{avg_sc} 点", "最高点": f"{max_sc} 点", "最低点": f"{min_sc} 点"})
-                else:
-                    class_rows.append({"クラス": f"{c_code}組", "提出人数": "0 人", "平均点": "-", "最高点": "-", "最低点": "-"})
+        tab_t1, tab_t2 = st.tabs(["📋 生徒別 成績一覧", "📊 設問別 正答率・分析"])
 
-            other_df = df_cls[~df_cls['クラスコード'].isin(target_classes)]
-            if len(other_df) > 0:
-                class_rows.append({
-                    "クラス": "その他 (31〜36以外)",
-                    "提出人数": f"{len(other_df)} 人",
-                    "平均点": f"{round(other_df['合計点'].mean(), 1)} 点",
-                    "最高点": f"{int(other_df['合計点'].max())} 点",
-                    "最低点": f"{int(other_df['合計点'].min())} 点"
-                })
+        with tab_t1:
+            df_sorted = df_display.sort_values(by=['STUDENT ID', '日時']).copy()
+            drop_internal = [c for c in ['_record_uid'] if c in df_sorted.columns]
+            df_export = df_sorted.drop(columns=drop_internal)
 
-            st.dataframe(pd.DataFrame(class_rows), use_container_width=True, hide_index=True)
+            base_cols = ['日時', 'TEST ID', 'STUDENT ID', '合計点']
+            q_cols = [f'Q{i}' for i in range(1, ref_max_q + 1) if f'Q{i}' in df_export.columns]
+            c_cols = [f'Q{i}_正誤' for i in range(1, ref_max_q + 1) if f'Q{i}_正誤' in df_export.columns]
+            ordered_cols = [c for c in base_cols if c in df_export.columns] + q_cols + c_cols
+            extra_cols = [c for c in df_export.columns if c not in ordered_cols]
+            df_export = df_export[ordered_cols + extra_cols]
 
-            st.markdown("---")
-            st.subheader("2. クラス別 正答率ワースト5問題")
-            ref_max_q = int(ref_t_cfg.get("max_questions", MAX_Q))
-            ref_ans_key = load_answer_key(selected_test_id, ref_max_q)
+            st.dataframe(df_export, hide_index=True, use_container_width=True)
 
-            def get_class_worst5(sub_df, max_q, ans_key):
-                if sub_df.empty:
-                    return []
-                q_stats = []
-                for i in range(1, max_q + 1):
-                    q = f'Q{i}'
-                    corr_col = f'{q}_正誤'
-                    wrong_mask = None
-                    if corr_col in sub_df.columns:
-                        corr_series = pd.to_numeric(sub_df[corr_col], errors='coerce')
-                        acc_val = corr_series.mean() * 100
-                        wrong_mask = (corr_series == 0)
-                    elif q in sub_df.columns:
-                        c_ans = str(ans_key.get(q, "")).strip()
-                        u_ser = sub_df[q].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
-                        acc_val = (u_ser == c_ans).mean() * 100
-                        wrong_mask = (u_ser != c_ans)
-                    else:
-                        continue
-                    if pd.isna(acc_val):
-                        continue
-
-                    # 不正解者の解答から最多の誤答番号を抽出
-                    most_common_wrong = "-"
-                    if q in sub_df.columns and wrong_mask is not None:
-                        wrong_raw = (
-                            sub_df.loc[wrong_mask, q]
-                            .dropna()
-                            .astype(str)
-                            .str.strip()
-                            .str.replace(r'\.0$', '', regex=True)
-                        )
-                        valid_wrong = wrong_raw[~wrong_raw.isin(['', '-', '0', 'nan', 'None', 'NaN'])]
-                        if not valid_wrong.empty:
-                            vc = valid_wrong.value_counts()
-                            max_cnt = vc.max()
-                            top_nums = sorted(
-                                vc[vc == max_cnt].index.tolist(),
-                                key=lambda x: int(x) if x.isdigit() else 999
-                            )
-                            most_common_wrong = ", ".join(top_nums)
-                        elif not wrong_raw.empty:
-                            most_common_wrong = "未解答"
-
-                    q_stats.append({
-                        '問題番号': q,
-                        '正答率': f"{float(acc_val):.1f}%",
-                        '最多の誤答': most_common_wrong,
-                        '_acc_num': float(acc_val),
-                        '_q_num': i
-                    })
-                q_stats.sort(key=lambda x: (x['_acc_num'], x['_q_num']))
-                return [
-                    {
-                        '順位': f"{rank_idx + 1}位",
-                        '問題番号': item['問題番号'],
-                        '正答率': item['正答率'],
-                        '最多の誤答': item['最多の誤答']
-                    }
-                    for rank_idx, item in enumerate(q_stats[:5])
-                ]
-
-            display_class_groups = [(f"{c_code}組", df_cls[df_cls['クラスコード'] == c_code]) for c_code in target_classes]
-            if len(other_df) > 0:
-                display_class_groups.append(("その他 (31〜36以外)", other_df))
-
-            for row_start in range(0, len(display_class_groups), 3):
-                cols_w = st.columns(3)
-                for col_offset in range(3):
-                    idx_cls = row_start + col_offset
-                    if idx_cls >= len(display_class_groups):
-                        break
-                    cls_label, sub_cls_df = display_class_groups[idx_cls]
-                    with cols_w[col_offset]:
-                        with st.container(border=True):
-                            st.markdown(f"**🏫 {cls_label}**（提出: {len(sub_cls_df)} 人）")
-                            worst5_rows = get_class_worst5(sub_cls_df, ref_max_q, ref_ans_key)
-                            if worst5_rows:
-                                st.dataframe(
-                                    pd.DataFrame(worst5_rows),
-                                    use_container_width=True,
-                                    hide_index=True,
-                                    column_config={
-                                        "順位": st.column_config.TextColumn("順位", width="small"),
-                                        "問題番号": st.column_config.TextColumn("問題番号", width="small"),
-                                        "正答率": st.column_config.TextColumn("正答率", width="small"),
-                                        "最多の誤答": st.column_config.TextColumn("最多の誤答", width="small"),
-                                    }
-                                )
-                            else:
-                                st.caption("提出データがまだありません。")
-
-        st.markdown("---")
-        st.subheader("3. 個人別解答・得点一覧")
-
-        sort_option = st.radio(
-            "🔄 並べ替え順序を選択：",
-            ["生徒ID順（昇順）", "入力日時順（新しい順）", "高得点順（降順）", "低得点順（昇順）"],
-            horizontal=True,
-            key=f"sort_opt_{selected_test_id}"
-        )
-
-        if sort_option == "生徒ID順（昇順）" and 'STUDENT ID' in df_display.columns:
-            df_display = df_display.sort_values(by=['STUDENT ID', '日時'], ascending=[True, True]).reset_index(drop=True)
-        elif sort_option == "入力日時順（新しい順）" and '日時' in df_display.columns:
-            df_display = df_display.sort_values(by='日時', ascending=False).reset_index(drop=True)
-        elif sort_option == "高得点順（降順）":
-            df_display = df_display.sort_values(by=['合計点', 'STUDENT ID'], ascending=[False, True]).reset_index(drop=True)
-        elif sort_option == "低得点順（昇順）":
-            df_display = df_display.sort_values(by=['合計点', 'STUDENT ID'], ascending=[True, True]).reset_index(drop=True)
-
-        internal_cols = [c for c in df_display.columns if str(c).startswith('_')]
-        df_export = df_display.drop(columns=internal_cols).copy()
-        front_cols = [c for c in ['日時', 'TEST ID', 'STUDENT ID', '合計点'] if c in df_export.columns]
-        other_cols = [c for c in df_export.columns if c not in front_cols]
-        df_export = df_export[front_cols + other_cols]
-
-        timestamp_str = get_jst_now_str('%Y%m%d_%H%M')
-        csv_bytes = df_export.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-
-        if HAS_OPENPYXL:
-            col_dl1, col_dl2, _ = st.columns([1.5, 1.5, 3])
+            col_dl1, col_dl2 = st.columns(2)
             with col_dl1:
+                csv_bytes = df_export.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
                 st.download_button(
-                    label="📄 CSV出力（Excel対応）",
+                    label=f"📥 CSV形式でダウンロード (TEST_{selected_test_id}.csv)",
                     data=csv_bytes,
-                    file_name=f"test_{selected_test_id}_results_{timestamp_str}.csv",
+                    file_name=f"TEST_{selected_test_id}_results_{get_jst_now_str('%Y%m%d')}.csv",
                     mime="text/csv",
                     use_container_width=True
                 )
             with col_dl2:
-                excel_buffer = io.BytesIO()
-                with pd.ExcelWriter(excel_buffer, engine='openpyxl') as writer:
-                    df_export.to_excel(writer, index=False, sheet_name=f"TEST_{selected_test_id}")
-                st.download_button(
-                    label="📊 Excel出力（.xlsx）",
-                    data=excel_buffer.getvalue(),
-                    file_name=f"test_{selected_test_id}_results_{timestamp_str}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True
-                )
-        else:
-            col_dl1, _ = st.columns([1.8, 4.2])
-            with col_dl1:
-                st.download_button(
-                    label="📄 データ出力（CSV / Excel対応）",
-                    data=csv_bytes,
-                    file_name=f"test_{selected_test_id}_results_{timestamp_str}.csv",
-                    mime="text/csv",
-                    use_container_width=True
-                )
+                if HAS_OPENPYXL:
+                    excel_buf = io.BytesIO()
+                    with pd.ExcelWriter(excel_buf, engine='openpyxl') as writer:
+                        df_export.to_excel(writer, index=False, sheet_name=f"TEST_{selected_test_id}")
+                    st.download_button(
+                        label=f"📥 Excel形式でダウンロード (TEST_{selected_test_id}.xlsx)",
+                        data=excel_buf.getvalue(),
+                        file_name=f"TEST_{selected_test_id}_results_{get_jst_now_str('%Y%m%d')}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        use_container_width=True
+                    )
+                else:
+                    st.caption("※ Excel出力には openpyxl が必要です（CSVダウンロードをご利用ください）。")
 
-        st.caption("💡 テストデータや重複登録されたデータなど、不要な行の左端にある「削除選択」にチェックを入れて「削除する」を押すとデータを消去できます。")
-
-        df_edit = df_export.copy()
-        df_edit.insert(0, '削除選択', False)
-
-        edited_df = st.data_editor(
-            df_edit,
-            use_container_width=True,
-            hide_index=True,
-            disabled=[col for col in df_edit.columns if col != '削除選択'],
-            key=f"editor_{selected_test_id}_{sort_option}"
-        )
-
-        selected_rows_mask = edited_df['削除選択'] == True
-        if selected_rows_mask.any():
-            num_selected = int(selected_rows_mask.sum())
-            if st.button(f"🗑️ チェックした {num_selected} 件のデータを削除する", type="primary"):
-                uids_to_remove = df_display.loc[selected_rows_mask, '_record_uid'].tolist()
-                delete_rows_from_csv(uids_to_remove)
-                clear_results_read_cache()
-                st.success(f"{num_selected} 件のデータを削除しました。")
-                st.rerun()
+        with tab_t2:
+            ans_key_t = load_answer_key(selected_test_id, ref_max_q)
+            pts_key_t = load_points_key(selected_test_id, ref_max_q)
+            q_stats_rows = []
+            for i in range(1, ref_max_q + 1):
+                q = f'Q{i}'
+                corr_col = f'{q}_正誤'
+                if corr_col in df_display.columns:
+                    acc_val = pd.to_numeric(df_display[corr_col], errors='coerce').mean() * 100
+                    acc = 0.0 if pd.isna(acc_val) else round(float(acc_val), 1)
+                else:
+                    acc = 0.0
+                q_stats_rows.append({
+                    '問題': q,
+                    '正解': ans_key_t.get(q, '-'),
+                    '配点': pts_key_t.get(q, 0),
+                    '正答率 (%)': acc
+                })
+            df_q_stats = pd.DataFrame(q_stats_rows)
+            st.dataframe(df_q_stats, hide_index=True, use_container_width=True)
     else:
-        st.info("まだ採点データがありません。生徒がマークシートを提出するか、上の「📥 生徒の成績データをインポート」から過去のCSV/Excelファイルを読み込んでください。")
+        st.info("まだ採点データが登録されていません。")
 
 # =========================================================
-# 3. 管理者用モード（基本設定・正答・配点・危険な操作）
+# 3. 管理者用モード（模範解答・配点・大問・データ管理）
 # =========================================================
 elif mode == "管理者用":
-    st.header("■ 管理者用 各種設定ダッシュボード")
-    st.warning("💡 管理者用モード中は自動切断が無効になります。作業が終わったらブラウザのタブを閉じるか「生徒用」に切り替えるとサーバーの課金が停止します。")
-    tab1, tab0 = st.tabs(["📝 TEST ID別 正答・配点・大問管理", "⚙️ システム・パスワード・データ削除設定"])
-    
-    with tab0:
-        st.subheader("⚙️ グローバル上限設定")
-        c1, c2 = st.columns(2)
-        new_max_q = c1.number_input("システム全体の最大問題数", 1, 50, MAX_Q)
-        new_opts = c2.number_input("選択肢の数", 2, 9, NUM_OPTS)
-        if st.button("基本設定を保存", key="btn_save_global_cfg"):
-            save_json_file(CONFIG_FILE, {"max_questions": int(new_max_q), "num_options": int(new_opts)})
-            st.success("基本設定を更新しました！")
-            st.rerun()
-            
-        st.markdown("---")
-        st.subheader("🤖 Gemini API キーの設定")
-        input_gemini_key = st.text_input("Gemini API Key", value=saved_gemini_key, type="password")
-        if st.button("APIキーを保存"):
-            save_gemini_key(input_gemini_key)
-            st.success("Gemini APIキーを正常に保存しました！")
+    col_adm_h1, col_adm_h2 = st.columns([4, 1])
+    with col_adm_h1:
+        st.header("■ 管理者用 テスト設定・データ管理")
+    with col_adm_h2:
+        if st.button("🔓 ログアウト", use_container_width=True):
+            st.session_state.is_authenticated = False
             st.rerun()
 
-        st.markdown("---")
-        st.subheader("🔑 パスワードの変更（教員用・管理者用共通）")
-        st.caption("「教員用」および「管理者用」モードに入るための共通パスワードです。")
-        curr_pass_check = st.text_input("現在のパスワードを入力してください", type="password", key="pass_curr")
-        new_pass1 = st.text_input("新しいパスワード", type="password", key="pass_new1")
-        new_pass2 = st.text_input("新しいパスワード（確認のため再入力）", type="password", key="pass_new2")
-        
-        if st.button("パスワードを変更する", type="primary"):
-            if curr_pass_check != shared_password:
-                st.error("現在のパスワードが正しくありません。")
-            elif not new_pass1:
-                st.error("新しいパスワードを入力してください。")
-            elif new_pass1 != new_pass2:
-                st.error("新しいパスワードが一致しません。")
-            else:
-                save_password(new_pass1)
-                st.success("パスワードを正常に変更しました！")
-                st.rerun()
+    tab_adm1, tab_adm2, tab_adm3 = st.tabs([
+        "📝 模範解答・配点・大問・特殊ルール設定",
+        "🗂️ 生徒採点データの確認・削除",
+        "⚙️ システム設定・パスワード・リセット"
+    ])
 
-        st.markdown("---")
-        st.subheader("🚨 危険な操作（データ削除・初期化）")
-        st.caption("誤操作によるデータ消失を防ぐため、成績の一括削除および年度初期化は管理者用画面に集約されています。")
+    with tab_adm1:
+        reg_ids = get_registered_test_ids()
+        if reg_ids:
+            st.caption(f"現在登録済みの TEST ID: **{', '.join(reg_ids)}**")
 
-        with st.expander("⚠️ 危険な操作①：指定した TEST ID の生徒採点データをすべて一括削除", expanded=False):
-            df_admin_check = safe_read_csv(DATA_FILE)
-            admin_tids = get_clean_unique_test_ids(df_admin_check)
-            if admin_tids:
-                df_admin_check['TEST ID'] = df_admin_check['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
-                del_target_tid = st.selectbox("削除対象の TEST ID を選択", admin_tids, key="admin_del_target_tid")
-                target_cnt = int((df_admin_check['TEST ID'] == del_target_tid).sum())
-                st.warning(
-                    f"**TEST ID [{del_target_tid}]** に保存されている生徒の全採点結果（**{target_cnt} 件**）をすべて削除します。\n"
-                    "※ 他の TEST ID の成績データや、正答・配点の設定自体は消えずに残ります。削除後は元に戻せません。"
-                )
-                confirm_tid_del = st.checkbox(
-                    f"TEST ID [{del_target_tid}] の全採点結果（{target_cnt} 件）を削除することに同意します",
-                    value=False,
-                    key=f"chk_del_all_{del_target_tid}"
-                )
-                if st.button(
-                    f"🗑️ TEST ID [{del_target_tid}] の全採点結果をすべて削除する",
-                    type="primary",
-                    disabled=not confirm_tid_del,
-                    key=f"btn_del_all_{del_target_tid}"
-                ):
-                    del_cnt = delete_all_results_by_test_id(del_target_tid)
-                    clear_results_read_cache()
-                    st.success(f"✅ TEST ID [{del_target_tid}] の生徒採点結果（{del_cnt} 件）をすべて削除しました。")
-                    st.rerun()
-            else:
-                st.info("現在削除可能な生徒採点データはありません。")
+        col_tid_sel1, col_tid_sel2 = st.columns([1.2, 2.8])
+        with col_tid_sel1:
+            target_tid_raw = st.text_input("設定・編集する TEST ID (2桁 例: 01)", value="01", max_chars=2, key="admin_target_tid_input")
+        target_tid = to_halfwidth_str(target_tid_raw).zfill(2) if to_halfwidth_str(target_tid_raw).isdigit() else "01"
 
-        with st.expander("🚨 危険な操作②：新年度用 全テスト設定・全生徒成績の一括リセット（初期化）", expanded=False):
-            st.error(
-                "**【警告】この操作を実行すると、以下のデータがすべて完全に削除され、元に戻せません：**\n"
-                "- すべての TEST ID の正答・配点・大問区切り・完答ルール・テスト基本設定\n"
-                "- すべての生徒の採点結果（`test_results.csv` および個別採点データ）\n\n"
-                "※ パスワード・グローバル上限設定・Gemini APIキーは保持されます。"
-            )
-            st.info("💡 必要な場合は、実行前に「📝 TEST ID別 正答・配点・大問管理」および「教員用」画面からCSV/Excelファイルをダウンロードしてバックアップを保存してください。")
-            
-            reset_word = st.text_input(
-                "確認のため、半角大文字で「RESET」と入力してください",
-                value="",
-                key="annual_reset_word"
-            )
-            reset_chk = st.checkbox(
-                "すべてのテスト設定と生徒成績データが完全に削除されることを理解し、一括削除します",
-                value=False,
-                key="annual_reset_chk"
-            )
-            can_reset_all = (reset_word.strip() == "RESET") and reset_chk
-            if st.button("🗑️ 新年度用に全テスト設定・全生徒成績を一括削除する", type="primary", disabled=not can_reset_all):
-                reset_all_academic_year_data()
-                clear_results_read_cache()
-                st.success("✅ すべてのテスト設定と生徒成績データを一括削除しました。新年度の設定を登録できます。")
-                st.rerun()
+        prev_tid = st.session_state.get("prev_target_test_id")
+        force_reload = st.session_state.pop(f"force_reload_{target_tid}", False)
 
-    with tab1:
-        st.subheader("📝 TEST ID 別 正答・配点・大問管理")
-        all_ans_data = load_json_file(ANSWER_KEY_FILE, {})
-        all_pts_data = load_json_file(POINTS_KEY_FILE, {})
-        existing_test_ids = sorted(list(set(list(all_ans_data.keys()) + list(all_pts_data.keys()))))
-        if not existing_test_ids: existing_test_ids = ["01"]
+        t_cfg = load_test_config(target_tid)
+        saved_max_q = int(t_cfg.get("max_questions", 37))
+        saved_total_score = int(t_cfg.get("total_score", 100))
 
-        col_tid1, col_tid2 = st.columns([2, 2])
-        with col_tid1:
-            selected_t_id = st.selectbox("📌 編集する TEST ID を選択", existing_test_ids)
-        with col_tid2:
-            new_t_input = st.text_input("新規 TEST ID を直接入力（例: 02）", value="")
-            if new_t_input: selected_t_id = str(new_t_input).zfill(2)
+        if prev_tid != target_tid or force_reload:
+            st.session_state["prev_target_test_id"] = target_tid
+            st.session_state[f"cfg_max_q_{target_tid}"] = max(1, min(saved_max_q, MAX_Q))
+            st.session_state[f"cfg_total_score_{target_tid}"] = saved_total_score
 
-        target_test_id = str(selected_t_id).zfill(2)
-        t_config = load_test_config(target_test_id)
-        t_max_q = int(t_config.get("max_questions", 37))
-        t_total_score = int(t_config.get("total_score", 100))
+            loaded_ans = load_answer_key(target_tid, MAX_Q)
+            loaded_pts = load_points_key(target_tid, MAX_Q)
+            for i in range(1, MAX_Q + 1):
+                q_k = f"Q{i}"
+                set_admin_answer_state(target_tid, q_k, loaded_ans.get(q_k, 1))
+                st.session_state[f"pts_{target_tid}_{q_k}"] = int(loaded_pts.get(q_k, 2))
 
-        force_reload = st.session_state.pop(f"force_reload_{target_test_id}", False)
-        if force_reload or "prev_target_test_id" not in st.session_state or st.session_state.prev_target_test_id != target_test_id:
-            st.session_state.prev_target_test_id = target_test_id
-            loaded_ans = load_answer_key(target_test_id, t_max_q)
-            loaded_pts = load_points_key(target_test_id, t_max_q)
-            loaded_secs = load_sections_config(target_test_id)
-            sync_sections_to_session(target_test_id, loaded_secs, t_max_q)
-            st.session_state[f"cfg_max_q_{target_test_id}"] = t_max_q
-            st.session_state[f"cfg_total_sc_{target_test_id}"] = t_total_score
-            for i in range(1, 51):
-                q_k = f'Q{i}'
-                set_admin_answer_state(target_test_id, q_k, loaded_ans.get(q_k, 1))
-                st.session_state[f"pts_{target_test_id}_{q_k}"] = loaded_pts.get(q_k, 2)
+            loaded_secs = load_sections_config(target_tid)
+            sync_sections_to_session(target_tid, loaded_secs, max(1, min(saved_max_q, MAX_Q)))
 
-        st.info(f"現在 **TEST ID: {target_test_id}** の正答・配点を設定・編集しています。")
-
-        with st.container(border=True):
-            st.markdown("**💾 テスト設定（正解・配点・大問・完答ルール）のCSV出力・読み込み**")
-            st.caption("設定をCSVで保存しておけば、プログラム更新（再デプロイ）後もCSVをアップロードするだけで1クリック復元できます。")
-            
-            col_io1, col_io2 = st.columns([1.2, 2])
-            with col_io1:
-                st.write("")
-                settings_csv_bytes = export_test_settings_csv(target_test_id)
+        with st.expander("📤 / 📥 テスト設定のCSVエクスポート・インポート", expanded=False):
+            c_csv1, c_csv2 = st.columns(2)
+            with c_csv1:
                 st.download_button(
-                    label=f"📥 TEST ID [{target_test_id}] の設定をCSV出力",
-                    data=settings_csv_bytes,
-                    file_name=f"test_config_{target_test_id}.csv",
+                    label=f"📥 TEST ID [{target_tid}] の設定をCSV出力",
+                    data=export_test_settings_csv(target_tid),
+                    file_name=f"test_config_{target_tid}.csv",
                     mime="text/csv",
                     use_container_width=True
                 )
-            with col_io2:
-                uploaded_cfg_csv = st.file_uploader(
-                    f"CSVから TEST ID [{target_test_id}] に設定を読み込む",
-                    type=["csv"],
-                    key=f"cfg_csv_uploader_{target_test_id}"
-                )
-                if uploaded_cfg_csv is not None:
-                    if st.button(f"📤 このCSVから TEST ID [{target_test_id}] に反映する", type="primary", use_container_width=True):
-                        ok, io_msg = import_test_settings_csv(uploaded_cfg_csv, target_test_id)
-                        if ok:
-                            st.success(io_msg)
+            with c_csv2:
+                up_cfg_csv = st.file_uploader("設定CSVを読み込む", type=["csv"], key=f"cfg_csv_up_{target_tid}")
+                if up_cfg_csv is not None:
+                    if st.button("CSVの設定を反映する", key=f"btn_imp_cfg_{target_tid}"):
+                        ok_cfg, msg_cfg = import_test_settings_csv(up_cfg_csv, target_tid)
+                        if ok_cfg:
+                            st.success(msg_cfg)
                             st.rerun()
                         else:
-                            st.error(io_msg)
-        
-        with st.expander("📷 【AI機能】解答例の画像から「正答」のみを自動抽出して入力欄に反映", expanded=False):
-            st.caption("マーク黒塗り型（REACH・プレノート等）や、正解番号記載型（過去問集の解答・採点表等）の画像をアップロードすると、配点や大問設定はそのまま保持した状態で「正答」だけを入力欄に反映します。")
-            active_api_key = saved_gemini_key or os.environ.get("GEMINI_API_KEY", "")
-            if not active_api_key:
-                st.warning("⚠️ Gemini APIキーが未設定です。「⚙️ システム・パスワード・データ削除設定」タブで保存してください。")
-                active_api_key = st.text_input("Gemini API Key を一時入力", type="password", key="temp_gemini_key")
+                            st.error(msg_cfg)
 
-            master_img_file = st.file_uploader("解答例の画像を選択（JPG, PNG）", type=["jpg", "jpeg", "png"], key=f"master_img_uploader_{target_test_id}")
-            
-            if master_img_file is not None:
-                rot_key = f"ai_rot_deg_{target_test_id}"
-                if rot_key not in st.session_state:
-                    st.session_state[rot_key] = 0
-
-                col_rot1, col_rot2, col_rot3, col_rot4 = st.columns([1.2, 1.2, 1.2, 1.4])
-                with col_rot1:
-                    if st.button("🔄 右に90度回転", key=f"btn_rot_right_{target_test_id}", use_container_width=True):
-                        st.session_state[rot_key] = (st.session_state[rot_key] + 90) % 360
-                        st.rerun()
-                with col_rot2:
-                    if st.button("🔄 左に90度回転", key=f"btn_rot_left_{target_test_id}", use_container_width=True):
-                        st.session_state[rot_key] = (st.session_state[rot_key] - 90) % 360
-                        st.rerun()
-                with col_rot3:
-                    if st.button("↩️ 向きをリセット", key=f"btn_rot_reset_{target_test_id}", use_container_width=True):
-                        st.session_state[rot_key] = 0
-                        st.rerun()
-                with col_rot4:
-                    st.write("")
-                    st.caption(f"現在の回転: **{st.session_state[rot_key]}度**")
-
-                selected_deg = st.session_state[rot_key]
-
-                master_img_file.seek(0)
-                preview_img = Image.open(master_img_file)
-                preview_img = ImageOps.exif_transpose(preview_img)
-                if selected_deg == 90:
-                    preview_img = preview_img.rotate(-90, expand=True)
-                elif selected_deg == 270:
-                    preview_img = preview_img.rotate(90, expand=True)
-                elif selected_deg == 180:
-                    preview_img = preview_img.rotate(180, expand=True)
-
-                st.image(preview_img, caption=f"アップロードした解答例画像（回転: {selected_deg}度）", width=400)
-                if st.button("🤖 この画像から「正答」のみを自動抽出して下の欄に入れる ▶", type="primary", key=f"btn_ai_ans_{target_test_id}"):
-                    with st.spinner("Gemini AIが解答画像から正答番号を読み取り中..."):
-                        ext_data, msg = analyze_master_answer_sheet_ai(master_img_file, active_api_key, max_q_limit=t_max_q, rotate_deg=selected_deg)
-                        if ext_data and "answers" in ext_data:
-                            extracted_ans = ext_data["answers"]
-                            for i in range(1, t_max_q + 1):
-                                q_k = f"Q{i}"
-                                if q_k in extracted_ans:
-                                    val = int(extracted_ans[q_k])
-                                    if 0 <= val <= NUM_OPTS:
-                                        set_admin_answer_state(target_test_id, q_k, val)
-
-                            st.session_state[f"ai_ans_notice_{target_test_id}"] = msg
+        with st.expander("✨ AI（Gemini）で模範解答画像から正答を自動読み取り", expanded=False):
+            if not saved_gemini_key:
+                st.warning("「⚙️ システム設定・パスワード・リセット」タブで Gemini API キーを設定すると利用できます。")
+            else:
+                col_ai1, col_ai2 = st.columns([2, 1])
+                with col_ai1:
+                    master_img = st.file_uploader("模範解答・解答一覧の画像を選択", type=["jpg", "jpeg", "png"], key=f"master_ai_img_{target_tid}")
+                with col_ai2:
+                    rot_deg = st.selectbox("画像の回転補正（度）", [0, 90, 180, 270], key=f"master_ai_rot_{target_tid}")
+                if master_img is not None:
+                    if st.button("🤖 AIで正答を自動抽出する", type="primary", key=f"btn_ai_extract_{target_tid}"):
+                        curr_q_lim = int(st.session_state.get(f"cfg_max_q_{target_tid}", saved_max_q))
+                        with st.spinner("Gemini AIが画像を解析中..."):
+                            ai_res, ai_msg = analyze_master_answer_sheet_ai(master_img, saved_gemini_key, max_q_limit=curr_q_lim, rotate_deg=rot_deg)
+                        if ai_res and "answers" in ai_res:
+                            for q_k, a_val in ai_res["answers"].items():
+                                set_admin_answer_state(target_tid, q_k, a_val)
+                            st.success(ai_msg)
                             st.rerun()
                         else:
-                            st.error(msg)
-
-            if f"ai_ans_notice_{target_test_id}" in st.session_state:
-                st.success(st.session_state.pop(f"ai_ans_notice_{target_test_id}"))
+                            st.error(ai_msg)
 
         st.markdown("---")
-
-        st.markdown("##### ⚙️ 1. テスト基本設定（問題数・合計点）")
-        col_cfg1, col_cfg2, col_cfg3 = st.columns([2, 2, 1])
-        new_max_q_val = col_cfg1.number_input("問題数 (1〜50)", min_value=1, max_value=50, value=t_max_q, step=1, key=f"cfg_max_q_{target_test_id}")
-        new_total_score_val = col_cfg2.number_input("合計点 (目標満点)", min_value=1, max_value=500, value=t_total_score, step=1, key=f"cfg_total_sc_{target_test_id}")
-        
-        if col_cfg3.button("基本設定を保存"):
-            save_test_config(target_test_id, new_max_q_val, new_total_score_val)
-            st.session_state[f"force_reload_{target_test_id}"] = True
-            st.success("基本設定を保存しました！")
-            st.rerun()
+        st.subheader(f"1. 基本設定（TEST ID: {target_tid}）")
+        clamp_session_int(f"cfg_max_q_{target_tid}", 1, MAX_Q, saved_max_q)
+        c_cfg1, c_cfg2 = st.columns(2)
+        with c_cfg1:
+            edit_max_q = st.number_input("出題数（問）", min_value=1, max_value=MAX_Q, key=f"cfg_max_q_{target_tid}")
+        with c_cfg2:
+            edit_total_score = st.number_input("テスト満点（点）", min_value=1, max_value=1000, value=saved_total_score, key=f"cfg_total_score_{target_tid}")
 
         st.markdown("---")
-        st.markdown("##### 📚 2. 大問の区切り（セクション）設定")
-        existing_sections = load_sections_config(target_test_id)
-        
-        k_num_sec = f"num_sec_{target_test_id}"
-        def_num_sec = clamp_session_int(k_num_sec, 1, 10, max(len(existing_sections), 1))
+        st.subheader("2. 大問区分（小計・レーダーチャート用）")
+        sec_key_num = f"num_sec_{target_tid}"
+        if sec_key_num not in st.session_state:
+            st.session_state[sec_key_num] = max(1, len(load_sections_config(target_tid)))
+        num_sections = st.number_input("大問の数（0〜10）", min_value=0, max_value=10, key=sec_key_num)
 
-        col_sec_num, _ = st.columns([2, 1])
-        num_sections = col_sec_num.number_input(
-            "大問の数",
-            min_value=1,
-            max_value=10,
-            value=def_num_sec,
-            step=1,
-            key=k_num_sec
-        )
-        
-        new_sections_list = []
-        for sec_idx in range(int(num_sections)):
-            default_sec = existing_sections[sec_idx] if sec_idx < len(existing_sections) else {}
-            c_name, c_s, c_e = st.columns([2, 1.5, 1.5])
-            s_name = c_name.text_input(
-                f"大問{sec_idx+1} 名称",
-                value=default_sec.get("name", f"第{sec_idx+1}問"),
-                key=f"sec_name_{target_test_id}_{sec_idx}"
-            )
-            k_sec_s = f"sec_start_{target_test_id}_{sec_idx}"
-            k_sec_e = f"sec_end_{target_test_id}_{sec_idx}"
-            def_start = clamp_session_int(k_sec_s, 1, t_max_q, default_sec.get("start", 1))
-            def_end = clamp_session_int(k_sec_e, 1, t_max_q, default_sec.get("end", min(5, t_max_q)))
-            
-            s_start = c_s.number_input("開始問", min_value=1, max_value=t_max_q, value=def_start, step=1, key=k_sec_s)
-            s_end = c_e.number_input("終了問", min_value=1, max_value=t_max_q, value=def_end, step=1, key=k_sec_e)
-            new_sections_list.append({"name": s_name, "start": int(s_start), "end": int(s_end)})
-
-        if st.button("大問区切り設定を保存", type="secondary"):
-            save_sections_config(target_test_id, new_sections_list)
-            st.session_state[f"force_reload_{target_test_id}"] = True
-            st.success("大問設定を保存しました！")
-            st.rerun()
+        edited_sections = []
+        for idx in range(int(num_sections)):
+            sc1, sc2, sc3 = st.columns([2, 1, 1])
+            s_name = sc1.text_input(f"大問{idx+1} 名称", value=st.session_state.get(f"sec_name_{target_tid}_{idx}", f"第{idx+1}問"), key=f"sec_name_{target_tid}_{idx}")
+            s_start = sc2.number_input(f"開始問", min_value=1, max_value=int(edit_max_q), value=min(st.session_state.get(f"sec_start_{target_tid}_{idx}", 1), int(edit_max_q)), key=f"sec_start_{target_tid}_{idx}")
+            s_end = sc3.number_input(f"終了問", min_value=1, max_value=int(edit_max_q), value=min(st.session_state.get(f"sec_end_{target_tid}_{idx}", int(edit_max_q)), int(edit_max_q)), key=f"sec_end_{target_tid}_{idx}")
+            edited_sections.append({"name": s_name, "start": int(s_start), "end": int(s_end)})
 
         st.markdown("---")
-        st.markdown("##### 📝 3. 特殊配点（完答・順不同ルール）の設定")
-        current_rules = load_special_rules(target_test_id)
-        
-        special_q_set = set()
-        for r in current_rules:
-            for q_num in get_rule_question_numbers(r):
-                special_q_set.add(q_num)
-
-        rule_type_sel = st.radio(
-            "特殊配点ルールのタイプ",
-            [
-                "通常完答 (例: 問18〜問21で4点)",
-                "順不同のみ (例: 問22〜問23が順不同で部分点または完答)",
-                "順不同＋完答 (例: 問37〜38順不同 ＋ 問39も全問正解で完答)"
-            ],
-            key=f"rule_type_radio_{target_test_id}"
-        )
-
-        if "通常完答" in rule_type_sel:
-            k_sr_s = f"sr_start_q_{target_test_id}"
-            k_sr_e = f"sr_end_q_{target_test_id}"
-            def_sr_s = clamp_session_int(k_sr_s, 1, t_max_q, min(18, t_max_q))
-            def_sr_e = clamp_session_int(k_sr_e, 1, t_max_q, min(21, t_max_q))
-
-            col_sr1, col_sr2, col_sr3, col_sr4 = st.columns([1.5, 1.5, 1.5, 1.5])
-            s_q = col_sr1.number_input("完答 開始問", min_value=1, max_value=t_max_q, value=def_sr_s, step=1, key=k_sr_s)
-            e_q = col_sr2.number_input("完答 終了問", min_value=1, max_value=t_max_q, value=def_sr_e, step=1, key=k_sr_e)
-            r_pts = col_sr3.number_input("完答時 得点", min_value=1, max_value=50, value=4, step=1, key=f"sr_pts_{target_test_id}")
-
-            st.write("")
-            if col_sr4.button("通常完答ルールを追加", type="secondary", key=f"btn_add_sr_{target_test_id}"):
-                if s_q > e_q:
-                    st.error("開始問は終了問以下にしてください。")
-                else:
-                    new_rule = {"type": "range", "start": int(s_q), "end": int(e_q), "points": int(r_pts)}
-                    if new_rule not in current_rules:
-                        current_rules.append(new_rule)
-                        save_special_rules(target_test_id, current_rules)
-                        st.success("通常完答ルールを追加しました！")
-                        st.rerun()
-
-        elif "順不同のみ" in rule_type_sel:
-            k_uo_s = f"uo_start_q_{target_test_id}"
-            k_uo_e = f"uo_end_q_{target_test_id}"
-            def_uo_s = clamp_session_int(k_uo_s, 1, t_max_q, min(22, t_max_q))
-            def_uo_e = clamp_session_int(k_uo_e, 1, t_max_q, min(23, t_max_q))
-
-            col_uo1, col_uo2, col_uo3, col_uo4 = st.columns([1.3, 1.3, 1.8, 1.6])
-            uo_s = col_uo1.number_input("順不同 開始問", min_value=1, max_value=t_max_q, value=def_uo_s, step=1, key=k_uo_s)
-            uo_e = col_uo2.number_input("順不同 終了問", min_value=1, max_value=t_max_q, value=def_uo_e, step=1, key=k_uo_e)
-            uo_mode = col_uo3.selectbox(
-                "採点方式",
-                ["1問正解ごとに得点（部分点あり）", "全問正解で得点（完答）"],
-                key=f"uo_scoring_mode_{target_test_id}"
-            )
-            is_uo_partial = ("部分点あり" in uo_mode)
-            pts_label = "1問あたりの得点" if is_uo_partial else "全問正解時の得点"
-            uo_pts = col_uo4.number_input(pts_label, min_value=1, max_value=50, value=4, step=1, key=f"uo_pts_{target_test_id}")
-
-            if st.button("順不同ルールを追加", type="secondary", key=f"btn_add_uo_only_{target_test_id}"):
-                if uo_s >= uo_e:
-                    st.error("順不同は2問以上の範囲（開始問 < 終了問）を指定してください。")
-                else:
-                    new_rule = {"type": "unordered_only", "start": int(uo_s), "end": int(uo_e), "points": int(uo_pts), "partial": is_uo_partial}
-                    if new_rule not in current_rules:
-                        current_rules.append(new_rule)
-                        save_special_rules(target_test_id, current_rules)
-                        st.success("順不同ルールを追加しました！")
-                        st.rerun()
-
-        elif "順不同＋完答" in rule_type_sel:
-            k_uc_us = f"uc_u_start_{target_test_id}"
-            k_uc_ue = f"uc_u_end_{target_test_id}"
-            def_uc_us = clamp_session_int(k_uc_us, 1, t_max_q, max(1, min(37, t_max_q - 1)))
-            def_uc_ue = clamp_session_int(k_uc_ue, 1, t_max_q, min(38, t_max_q))
-
-            col_uc1, col_uc2, col_uc3, col_uc4 = st.columns([1.3, 1.3, 1.8, 1.4])
-            uc_us = col_uc1.number_input("順不同 開始問", min_value=1, max_value=t_max_q, value=def_uc_us, step=1, key=k_uc_us)
-            uc_ue = col_uc2.number_input("順不同 終了問", min_value=1, max_value=t_max_q, value=def_uc_ue, step=1, key=k_uc_ue)
-            extra_mode = col_uc3.selectbox(
-                "追加で完答に含める設問",
-                ["なし（順不同のみで完答）", "1問追加（例: 問39）", "範囲で追加（例: 問39〜40）"],
-                key=f"uc_extra_mode_{target_test_id}"
-            )
-            uc_pts = col_uc4.number_input("完答時 得点", min_value=1, max_value=50, value=4, step=1, key=f"uc_pts_{target_test_id}")
-
-            uc_es, uc_ee = 0, 0
-            if extra_mode == "1問追加（例: 問39）":
-                k_uc_single = f"uc_e_single_{target_test_id}"
-                def_single = clamp_session_int(k_uc_single, 1, t_max_q, min(uc_ue + 1, t_max_q))
-                single_q = st.number_input("追加する設問番号", min_value=1, max_value=t_max_q, value=def_single, step=1, key=k_uc_single)
-                uc_es, uc_ee = int(single_q), int(single_q)
-            elif extra_mode == "範囲で追加（例: 問39〜40）":
-                col_ex1, col_ex2 = st.columns(2)
-                k_uc_es = f"uc_e_start_{target_test_id}"
-                k_uc_ee = f"uc_e_end_{target_test_id}"
-                def_es = clamp_session_int(k_uc_es, 1, t_max_q, min(uc_ue + 1, t_max_q))
-                def_ee = clamp_session_int(k_uc_ee, 1, t_max_q, min(uc_ue + 2, t_max_q))
-                uc_es = int(col_ex1.number_input("追加指定 開始問", min_value=1, max_value=t_max_q, value=def_es, step=1, key=k_uc_es))
-                uc_ee = int(col_ex2.number_input("追加指定 終了問", min_value=1, max_value=t_max_q, value=def_ee, step=1, key=k_uc_ee))
-
-            if st.button("順不同＋完答ルールを追加", type="secondary", key=f"btn_add_uc_{target_test_id}"):
-                if uc_us >= uc_ue:
-                    st.error("順不同範囲は「開始問 < 終了問」（2問以上）にしてください。")
-                elif extra_mode != "なし（順不同のみで完答）" and uc_es > uc_ee:
-                    st.error("追加指定範囲は「開始問 <= 終了問」にしてください。")
-                elif extra_mode != "なし（順不同のみで完答）" and (uc_us <= uc_ee and uc_es <= uc_ue):
-                    st.error("順不同の範囲と追加指定の設問が重複しています。別の設問番号を指定してください。")
-                else:
-                    new_rule = {
-                        "type": "unordered_combo",
-                        "unordered_start": int(uc_us),
-                        "unordered_end": int(uc_ue),
-                        "extra_start": int(uc_es),
-                        "extra_end": int(uc_ee),
-                        "points": int(uc_pts)
-                    }
-                    if new_rule not in current_rules:
-                        current_rules.append(new_rule)
-                        save_special_rules(target_test_id, current_rules)
-                        st.success("順不同＋完答ルールを追加しました！")
-                        st.rerun()
-                    else:
-                        st.info("同じルールが既に登録されています。")
-
+        st.subheader("3. 特殊採点ルール（完答・順不同など）")
+        current_rules = load_special_rules(target_tid)
         if current_rules:
-            st.write("**登録済みの特殊ルール一覧:**")
-            for idx, r in enumerate(current_rules):
-                col_list1, col_list2 = st.columns([4, 1])
-                col_list1.write(format_special_rule_label(r))
-                if col_list2.button("削除", key=f"del_rule_{target_test_id}_{idx}"):
-                    current_rules.pop(idx)
-                    save_special_rules(target_test_id, current_rules)
+            for r_idx, r_item in enumerate(current_rules):
+                rc1, rc2 = st.columns([4.5, 0.8])
+                rc1.markdown(format_special_rule_label(r_item))
+                if rc2.button("削除", key=f"del_rule_{target_tid}_{r_idx}"):
+                    current_rules.pop(r_idx)
+                    save_special_rules(target_tid, current_rules)
+                    st.rerun()
+        else:
+            st.caption("現在登録されている特殊ルールはありません。")
+
+        with st.expander("➕ 新しい特殊ルールを追加する", expanded=False):
+            rule_type_choice = st.selectbox(
+                "ルールの種類",
+                ["通常完答（指定範囲がすべて正解で得点）", "順不同のみ（指定範囲内で順不同正解）", "順不同＋完答（順不同範囲と通常範囲の複合）"],
+                key=f"new_rule_type_{target_tid}"
+            )
+            if rule_type_choice.startswith("通常完答"):
+                nr1, nr2, nr3 = st.columns(3)
+                r_s = nr1.number_input("開始問", min_value=1, max_value=int(edit_max_q), value=1, key=f"nr_s_{target_tid}")
+                r_e = nr2.number_input("終了問", min_value=1, max_value=int(edit_max_q), value=min(2, int(edit_max_q)), key=f"nr_e_{target_tid}")
+                r_p = nr3.number_input("完答時の配点", min_value=1, max_value=100, value=4, key=f"nr_p_{target_tid}")
+                if st.button("この通常完答ルールを追加", key=f"add_r1_{target_tid}"):
+                    current_rules.append({"type": "range", "start": int(r_s), "end": int(r_e), "points": int(r_p)})
+                    save_special_rules(target_tid, current_rules)
+                    st.rerun()
+            elif rule_type_choice.startswith("順不同のみ"):
+                nr1, nr2, nr3, nr4 = st.columns(4)
+                r_s = nr1.number_input("開始問", min_value=1, max_value=int(edit_max_q), value=1, key=f"nr_uo_s_{target_tid}")
+                r_e = nr2.number_input("終了問", min_value=1, max_value=int(edit_max_q), value=min(2, int(edit_max_q)), key=f"nr_uo_e_{target_tid}")
+                r_partial = nr3.checkbox("1問ごとに部分点を与える", value=False, key=f"nr_uo_part_{target_tid}")
+                r_p = nr4.number_input("配点（完答または1問あたり）", min_value=1, max_value=100, value=4, key=f"nr_uo_p_{target_tid}")
+                if st.button("この順不同ルールを追加", key=f"add_r2_{target_tid}"):
+                    current_rules.append({"type": "unordered_only", "start": int(r_s), "end": int(r_e), "partial": bool(r_partial), "points": int(r_p)})
+                    save_special_rules(target_tid, current_rules)
+                    st.rerun()
+            else:
+                nr1, nr2, nr3, nr4, nr5 = st.columns(5)
+                u_s = nr1.number_input("順不同 開始問", min_value=1, max_value=int(edit_max_q), value=1, key=f"nr_uc_us_{target_tid}")
+                u_e = nr2.number_input("順不同 終了問", min_value=1, max_value=int(edit_max_q), value=min(2, int(edit_max_q)), key=f"nr_uc_ue_{target_tid}")
+                e_s = nr3.number_input("追加完答 開始問 (0でなし)", min_value=0, max_value=int(edit_max_q), value=0, key=f"nr_uc_es_{target_tid}")
+                e_e = nr4.number_input("追加完答 終了問 (0でなし)", min_value=0, max_value=int(edit_max_q), value=0, key=f"nr_uc_ee_{target_tid}")
+                r_p = nr5.number_input("全問正解時の配点", min_value=1, max_value=100, value=6, key=f"nr_uc_p_{target_tid}")
+                if st.button("この複合ルールを追加", key=f"add_r3_{target_tid}"):
+                    current_rules.append({
+                        "type": "unordered_combo",
+                        "unordered_start": int(u_s),
+                        "unordered_end": int(u_e),
+                        "extra_start": int(e_s),
+                        "extra_end": int(e_e),
+                        "points": int(r_p)
+                    })
+                    save_special_rules(target_tid, current_rules)
                     st.rerun()
 
         st.markdown("---")
-        st.markdown(f"###### ✍️ 個別配点・正答の入力・手動補正 (問1 〜 問{t_max_q})")
+        st.subheader("4. 各設問の正答・配点設定")
+        spec_covered_qs = set()
+        for r_item in current_rules:
+            spec_covered_qs.update(get_rule_question_numbers(r_item))
 
-        with st.container(border=True):
-            st.markdown("**⚡ 配点・大問・完答ルールの時短ツール**")
-            
-            copy_candidates = [tid for tid in existing_test_ids if tid != target_test_id]
-            if not copy_candidates:
-                copy_candidates = existing_test_ids
+        ans_options_admin = list(range(0, NUM_OPTS + 1))
+        edited_ans_dict = {}
+        edited_pts_dict = {}
 
-            col_cp1, col_cp2 = st.columns([1.8, 2.2])
-            with col_cp1:
-                src_test_id = st.selectbox("コピー元の TEST ID を選択", options=copy_candidates, key=f"copy_src_{target_test_id}")
-            with col_cp2:
-                st.write("")
-                st.write("")
-                if st.button("📋 この TEST ID から配点・大問・完答ルールをコピー", key=f"btn_copy_pts_{target_test_id}", use_container_width=True):
-                    src_cfg = load_test_config(src_test_id)
-                    copied_max_q = int(src_cfg.get("max_questions", t_max_q))
-                    copied_total_sc = int(src_cfg.get("total_score", t_total_score))
-                    save_test_config(target_test_id, copied_max_q, copied_total_sc)
+        for i in range(1, int(edit_max_q) + 1):
+            q_k = f"Q{i}"
+            curr_a = int(st.session_state.get(f"ans_{target_tid}_{q_k}", 1))
+            if curr_a not in ans_options_admin:
+                curr_a = 1
+            curr_p = int(st.session_state.get(f"pts_{target_tid}_{q_k}", 2))
 
-                    src_sections = load_sections_config(src_test_id)
-                    copied_sections = [dict(s) for s in src_sections]
-                    save_sections_config(target_test_id, copied_sections)
+            ac1, ac2, ac3 = st.columns([0.8, 3.2, 1.2])
+            ac1.markdown(f"**{q_k}**" + (" 🔒" if i in spec_covered_qs else ""))
+            picked_a = ac2.radio(
+                f"{q_k} 正答",
+                options=ans_options_admin,
+                index=ans_options_admin.index(curr_a),
+                horizontal=True,
+                key=f"ans_radio_{target_tid}_{q_k}",
+                label_visibility="collapsed"
+            )
+            st.session_state[f"ans_{target_tid}_{q_k}"] = int(picked_a)
+            edited_ans_dict[q_k] = int(picked_a)
 
-                    src_rules = load_special_rules(src_test_id)
-                    save_special_rules(target_test_id, [dict(r) for r in src_rules])
+            if i in spec_covered_qs:
+                ac3.caption("特殊ルール配点")
+                edited_pts_dict[q_k] = 0
+            else:
+                picked_p = ac3.number_input(
+                    f"{q_k} 配点",
+                    min_value=0,
+                    max_value=100,
+                    value=curr_p,
+                    key=f"pts_{target_tid}_{q_k}",
+                    label_visibility="collapsed"
+                )
+                edited_pts_dict[q_k] = int(picked_p)
 
-                    src_pts_dict = load_points_key(src_test_id, copied_max_q)
-                    copied_pts_to_save = {}
-                    for i in range(1, copied_max_q + 1):
-                        q_k = f'Q{i}'
-                        copied_pts_to_save[q_k] = int(src_pts_dict.get(q_k, 2))
-                    save_points_key(target_test_id, copied_pts_to_save)
+        normal_sum = sum(v for k, v in edited_pts_dict.items() if int(k.replace("Q", "")) not in spec_covered_qs)
+        rule_sum = sum(get_rule_max_points(r) for r in current_rules)
+        calc_total = normal_sum + rule_sum
 
-                    st.session_state[f"force_reload_{target_test_id}"] = True
-                    st.success(f"TEST ID [{src_test_id}] から配点・基本設定・大問区切り・完答ルールをコピーしました！")
+        if calc_total == int(edit_total_score):
+            st.success(f"✅ 配点合計: **{calc_total} 点**（設定満点 {edit_total_score} 点と一致しています）")
+        else:
+            st.warning(f"⚠️ 配点合計: **{calc_total} 点**（設定満点 {edit_total_score} 点と {calc_total - int(edit_total_score):+d} 点の差があります）")
+
+        if st.button(f"💾 TEST ID [{target_tid}] の設定を一括保存する", type="primary", use_container_width=True):
+            save_test_config(target_tid, int(edit_max_q), int(edit_total_score))
+            save_sections_config(target_tid, edited_sections)
+            save_answer_key(target_tid, edited_ans_dict)
+            save_points_key(target_tid, edited_pts_dict)
+            st.success(f"✅ TEST ID [{target_tid}] の設定を保存しました！")
+
+    with tab_adm2:
+        st.subheader("🗂️ 保存済み生徒採点データの確認・削除")
+        df_adm = safe_read_csv(DATA_FILE)
+        if not df_adm.empty:
+            adm_tids = ["すべて"] + get_clean_unique_test_ids(df_adm)
+            filter_tid = st.selectbox("表示する TEST ID で絞り込み", adm_tids, key="adm_filter_tid")
+
+            df_view = df_adm.copy()
+            df_view['TEST ID'] = df_view['TEST ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(2)
+            if 'STUDENT ID' in df_view.columns:
+                df_view['STUDENT ID'] = df_view['STUDENT ID'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True).str.zfill(4)
+
+            if filter_tid != "すべて":
+                df_view = df_view[df_view['TEST ID'] == filter_tid].copy()
+
+            df_view.insert(0, '削除選択', False)
+            disp_cols = [c for c in ['削除選択', '日時', 'TEST ID', 'STUDENT ID', '合計点', '_record_uid'] if c in df_view.columns]
+            edited_df = st.data_editor(
+                df_view[disp_cols],
+                hide_index=True,
+                use_container_width=True,
+                disabled=[c for c in disp_cols if c != '削除選択'],
+                key="adm_records_editor"
+            )
+
+            selected_uids = edited_df[edited_df['削除選択'] == True]['_record_uid'].tolist() if '_record_uid' in edited_df.columns else []
+            if selected_uids:
+                if st.button(f"🗑️ チェックした {len(selected_uids)} 件のデータを削除する", type="primary"):
+                    delete_rows_from_csv(selected_uids)
+                    clear_results_read_cache()
+                    st.success(f"{len(selected_uids)} 件のデータを削除しました。")
                     st.rerun()
 
             st.markdown("---")
+            st.markdown("##### ⚠️ TEST ID 単位での一括削除")
+            del_tids = get_clean_unique_test_ids(df_adm)
+            if del_tids:
+                c_del1, c_del2 = st.columns([2, 1.5])
+                target_del_tid = c_del1.selectbox("一括削除する TEST ID", del_tids, key="bulk_del_tid_sel")
+                if c_del2.button(f"TEST ID [{target_del_tid}] の全データを削除", type="secondary", use_container_width=True):
+                    cnt_del = delete_all_results_by_test_id(target_del_tid)
+                    clear_results_read_cache()
+                    st.success(f"TEST ID [{target_del_tid}] の生徒データ {cnt_del} 件をすべて削除しました。")
+                    st.rerun()
+        else:
+            st.info("現在保存されている生徒の採点データはありません。")
 
-            k_bk_s = f"bulk_s_{target_test_id}"
-            k_bk_e = f"bulk_e_{target_test_id}"
-            def_bk_s = clamp_session_int(k_bk_s, 1, t_max_q, 1)
-            def_bk_e = clamp_session_int(k_bk_e, 1, t_max_q, t_max_q)
+    with tab_adm3:
+        st.subheader("⚙️ システム基本設定・認証・年度リセット")
+        c_sys1, c_sys2 = st.columns(2)
+        with c_sys1:
+            new_max_q = st.number_input("システム最大設問数上限", min_value=10, max_value=100, value=int(MAX_Q))
+        with c_sys2:
+            new_num_opts = st.number_input("マーク選択肢の最大番号（例: 9 または 0〜9の最大値）", min_value=4, max_value=10, value=int(NUM_OPTS))
+        if st.button("システム上限設定を保存"):
+            save_global_config(new_max_q, new_num_opts)
+            st.success("システム上限設定を保存しました。")
+            st.rerun()
 
-            col_bk1, col_bk2, col_bk3, col_bk4 = st.columns([1, 1, 1, 1.5])
-            with col_bk1:
-                bulk_start = st.number_input("開始問", min_value=1, max_value=t_max_q, value=def_bk_s, step=1, key=k_bk_s)
-            with col_bk2:
-                bulk_end = st.number_input("終了問", min_value=1, max_value=t_max_q, value=def_bk_e, step=1, key=k_bk_e)
-            with col_bk3:
-                bulk_pts = st.number_input("配点 (点)", min_value=0, max_value=50, value=2, step=1, key=f"bulk_p_{target_test_id}")
-            with col_bk4:
-                st.write("")
-                st.write("")
-                if st.button("🔢 まとめて配点を設定", key=f"btn_bulk_pts_{target_test_id}", use_container_width=True):
-                    if bulk_start > bulk_end:
-                        st.error("開始問は終了問以下にしてください。")
-                    else:
-                        for i in range(int(bulk_start), int(bulk_end) + 1):
-                            if i not in special_q_set:
-                                q_k = f'Q{i}'
-                                st.session_state[f"pts_{target_test_id}_{q_k}"] = int(bulk_pts)
-                        st.success(f"問{bulk_start}〜問{bulk_end}を {bulk_pts}点 に設定しました！（最後に下の「一括保存」を押してください）")
-                        st.rerun()
-
-        admin_ans_input_style = st.radio(
-            "正答の入力方法の切り替え",
-            ["🔘 ラジオボタン（タップで選択）", "⌨️ 数字を直接入力（全角も自動変換）"],
-            horizontal=True,
-            key=f"admin_ans_input_style_{target_test_id}"
-        )
-
-        current_answers = load_answer_key(target_test_id, t_max_q)
-        current_points = load_points_key(target_test_id, t_max_q)
-        options = list(range(1, NUM_OPTS + 1))
-
-        # 全問入力してから一括保存するフォーム（1問ごとのリロードを防止）
-        form_key_admin = f"admin_ans_pts_form_{target_test_id}_{t_max_q}_{admin_ans_input_style}"
-        with st.form(key=form_key_admin):
-            admin_radio_ans_map = {}
-            admin_radio_pts_map = {}
-            edited_admin_left_df = None
-            edited_admin_right_df = None
-
-            if "ラジオボタン" in admin_ans_input_style:
-                def render_admin_radio_row(q_num):
-                    q_k = f'Q{q_num}'
-                    curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
-                    idx = options.index(curr_ans_val) if curr_ans_val in options else 0
-                    radio_widget_key = f"ans_radio_{target_test_id}_{q_k}"
-                    if radio_widget_key in st.session_state and st.session_state[radio_widget_key] not in options:
-                        del st.session_state[radio_widget_key]
-
-                    q_c1, q_c2, q_c3 = st.columns([0.45, 4.55, 1.0], gap="small")
-                    q_c1.markdown(f'<div class="q-label-compact">問{q_num}</div>', unsafe_allow_html=True)
-                    admin_radio_ans_map[q_k] = q_c2.radio(
-                        f"正答_問{q_num}",
-                        options=options,
-                        index=idx,
-                        horizontal=True,
-                        key=radio_widget_key,
-                        label_visibility="collapsed"
-                    )
-
-                    if q_num in special_q_set:
-                        q_c3.caption("🔒 特殊ルール対象")
-                        admin_radio_pts_map[q_k] = 0
-                    else:
-                        init_pt = int(st.session_state.get(f"pts_{target_test_id}_{q_k}", current_points.get(q_k, 2)))
-                        admin_radio_pts_map[q_k] = q_c3.number_input(
-                            f"配点_問{q_num}",
-                            min_value=0,
-                            max_value=50,
-                            value=init_pt,
-                            step=1,
-                            key=f"pts_{target_test_id}_{q_k}",
-                            label_visibility="collapsed"
-                        )
-
-                st.markdown("###### 📝 問 1 〜 25（左：正答 / 右：配点）")
-                for i in range(1, min(26, t_max_q + 1)):
-                    render_admin_radio_row(i)
-
-                if t_max_q >= 26:
-                    st.markdown("---")
-                    st.markdown(f"###### 📝 問 26 〜 {t_max_q}（左：正答 / 右：配点）")
-                    for i in range(26, t_max_q + 1):
-                        render_admin_radio_row(i)
+        st.markdown("---")
+        new_pass_val = st.text_input("教員用・管理者用 共通パスワード変更", value=shared_password, type="password")
+        if st.button("パスワードを更新"):
+            if new_pass_val.strip():
+                save_password(new_pass_val.strip())
+                st.success("パスワードを更新しました。")
             else:
-                # 数字を直接入力：エクセル形式（st.data_editor）
-                admin_left_rows = []
-                for i in range(1, min(26, t_max_q + 1)):
-                    q_k = f'Q{i}'
-                    curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
-                    is_sp = (i in special_q_set)
-                    init_pt = 0 if is_sp else int(st.session_state.get(f"pts_{target_test_id}_{q_k}", current_points.get(q_k, 2)))
-                    admin_left_rows.append({
-                        "問題": f"問 {i}",
-                        "正答": str(curr_ans_val),
-                        "配点": init_pt,
-                        "備考": "🔒 特殊ルール対象" if is_sp else "",
-                    })
+                st.error("空のパスワードは設定できません。")
 
-                admin_right_rows = []
-                if t_max_q >= 26:
-                    for i in range(26, t_max_q + 1):
-                        q_k = f'Q{i}'
-                        curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
-                        is_sp = (i in special_q_set)
-                        init_pt = 0 if is_sp else int(st.session_state.get(f"pts_{target_test_id}_{q_k}", current_points.get(q_k, 2)))
-                        admin_right_rows.append({
-                            "問題": f"問 {i}",
-                            "正答": str(curr_ans_val),
-                            "配点": init_pt,
-                            "備考": "🔒 特殊ルール対象" if is_sp else "",
-                        })
+        st.markdown("---")
+        new_api_val = st.text_input("Gemini API キー（模範解答自動読み取り用）", value=saved_gemini_key, type="password")
+        if st.button("Gemini API キーを保存"):
+            save_gemini_key(new_api_val.strip())
+            st.success("Gemini API キーを保存しました。")
 
-                col_a_l, col_a_r = st.columns(2)
-                with col_a_l:
-                    st.markdown("###### ◀ 問 1 〜 25（エクセル形式）")
-                    edited_admin_left_df = st.data_editor(
-                        pd.DataFrame(admin_left_rows),
-                        use_container_width=True,
-                        hide_index=True,
-                        num_rows="fixed",
-                        height=min(920, 38 + len(admin_left_rows) * 35),
-                        disabled=["問題", "備考"],
-                        column_config={
-                            "問題": st.column_config.TextColumn("問題", width="small"),
-                            "正答": st.column_config.TextColumn(f"正答 (0〜{NUM_OPTS})", max_chars=2, width="small"),
-                            "配点": st.column_config.NumberColumn("配点", min_value=0, max_value=50, step=1, width="small"),
-                            "備考": st.column_config.TextColumn("備考", width="small"),
-                        },
-                        key=f"admin_excel_left_{target_test_id}_{t_max_q}",
-                    )
-
-                with col_a_r:
-                    if t_max_q >= 26:
-                        st.markdown(f"###### ▶ 問 26 〜 {t_max_q}（エクセル形式）")
-                        edited_admin_right_df = st.data_editor(
-                            pd.DataFrame(admin_right_rows),
-                            use_container_width=True,
-                            hide_index=True,
-                            num_rows="fixed",
-                            height=min(920, 38 + len(admin_right_rows) * 35),
-                            disabled=["問題", "備考"],
-                            column_config={
-                                "問題": st.column_config.TextColumn("問題", width="small"),
-                                "正答": st.column_config.TextColumn(f"正答 (0〜{NUM_OPTS})", max_chars=2, width="small"),
-                                "配点": st.column_config.NumberColumn("配点", min_value=0, max_value=50, step=1, width="small"),
-                                "備考": st.column_config.TextColumn("備考", width="small"),
-                            },
-                            key=f"admin_excel_right_{target_test_id}_{t_max_q}",
-                        )
-
-            st.markdown("---")
-            saved_admin_btn = st.form_submit_button(
-                f"TEST ID [{target_test_id}] の設定を一括保存する",
-                type="primary",
-                use_container_width=True
-            )
-
-        if saved_admin_btn:
-            new_answers = {}
-            new_points = {}
-            invalid_admin_ans_qs = []
-
-            if "ラジオボタン" in admin_ans_input_style:
-                for q_num in range(1, t_max_q + 1):
-                    q_k = f'Q{q_num}'
-                    picked_int = int(admin_radio_ans_map.get(q_k, 1))
-                    st.session_state[f"ans_{target_test_id}_{q_k}"] = picked_int
-                    st.session_state[f"ans_text_{target_test_id}_{q_k}"] = str(picked_int)
-                    new_answers[q_k] = picked_int
-                    new_points[q_k] = 0 if (q_num in special_q_set) else int(admin_radio_pts_map.get(q_k, 2))
-            else:
-                all_admin_rows = []
-                if edited_admin_left_df is not None:
-                    all_admin_rows.extend(edited_admin_left_df.to_dict(orient="records"))
-                if edited_admin_right_df is not None:
-                    all_admin_rows.extend(edited_admin_right_df.to_dict(orient="records"))
-
-                for idx_r, row_item in enumerate(all_admin_rows):
-                    q_num = idx_r + 1
-                    q_k = f'Q{q_num}'
-                    curr_ans_val = int(st.session_state.get(f"ans_{target_test_id}_{q_k}", current_answers.get(q_k, 1)))
-                    raw_ans_in = "" if pd.isna(row_item.get("正答")) else str(row_item.get("正答", ""))
-                    parsed_int, is_err = normalize_admin_answer(raw_ans_in, NUM_OPTS)
-                    if is_err:
-                        invalid_admin_ans_qs.append(f"問{q_num}（「{raw_ans_in}」）")
-                        new_answers[q_k] = curr_ans_val
-                    else:
-                        st.session_state[f"ans_{target_test_id}_{q_k}"] = parsed_int
-                        st.session_state[f"ans_radio_{target_test_id}_{q_k}"] = parsed_int
-                        st.session_state[f"ans_text_{target_test_id}_{q_k}"] = str(parsed_int)
-                        new_answers[q_k] = parsed_int
-
-                    if q_num in special_q_set:
-                        new_points[q_k] = 0
-                    else:
-                        pt_raw = row_item.get("配点", 0)
-                        pt_val = 0 if pd.isna(pt_raw) else int(pt_raw)
-                        st.session_state[f"pts_{target_test_id}_{q_k}"] = pt_val
-                        new_points[q_k] = pt_val
-
-            calculated_total = sum(new_points.values()) + sum(get_rule_max_points(r) for r in current_rules)
-
-            if invalid_admin_ans_qs:
-                st.error(
-                    f"❌ **正答の入力エラー**: 次の設問に `0`〜`{NUM_OPTS}` 以外の文字が入力されています → {', '.join(invalid_admin_ans_qs)}"
-                )
-            elif calculated_total != t_total_score:
-                st.error(f"❌ **配点合計の不一致**: 現在入力された配点合計は **{calculated_total} 点** です。（目標満点: **{t_total_score} 点**）")
-            else:
-                save_answer_key(target_test_id, new_answers)
-                save_points_key(target_test_id, new_points)
-                save_test_config(target_test_id, t_max_q, t_total_score)
-                save_sections_config(target_test_id, new_sections_list)
-                save_special_rules(target_test_id, current_rules)
-                st.session_state[f"force_reload_{target_test_id}"] = True
-                st.success("設定を正常に保存しました！")
-                st.rerun()
+        st.markdown("---")
+        st.subheader("🚨 年度更新用：全データ一括リセット")
+        st.warning("すべての生徒採点データ・模範解答・配点・大問・特殊ルール設定を完全に消去します（パスワードとAPIキーは保持されます）。")
+        confirm_reset = st.checkbox("本当にすべてのテスト設定と生徒成績データを削除することに同意します", key="confirm_full_reset")
+        if st.button("🔥 全データを完全に初期化する", disabled=not confirm_reset):
+            reset_all_academic_year_data()
+            clear_results_read_cache()
+            st.success("すべてのテスト設定と生徒成績データを初期化しました。")
+            st.rerun()
