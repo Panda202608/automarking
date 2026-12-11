@@ -287,7 +287,7 @@ def get_analysis_queue_manager():
 # 自動切断設定：
 #   1) 5分間操作がなければ強制切断 (IDLE_TIMEOUT_SEC)
 #   2) 接続開始から10分経過で無条件に強制切断 (MAX_SESSION_SEC)
-#   ※ 管理者用（ログイン済み）のみ作業中のデータ消失防止のため除外
+#   ※ 管理者用（ログイン済み）のみ作業中のデータ消失防止のため除外＋キープアライブ維持
 # ---------------------------------------------------------
 IDLE_TIMEOUT_SEC = 5 * 60   # 5分（300秒）
 MAX_SESSION_SEC = 10 * 60   # 10分（600秒）
@@ -552,7 +552,13 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
             }}
 
             function checkTimeouts() {{
-                if (targetWin._isTimedOut || targetWin._adminExempt) return true;
+                if (targetWin._adminExempt) {{
+                    targetWin._isTimedOut = false;
+                    targetWin._lastActivityTime = Date.now();
+                    targetWin._sessionStartTime = Date.now();
+                    return false;
+                }}
+                if (targetWin._isTimedOut) return true;
                 const now = Date.now();
                 if (now - targetWin._sessionStartTime >= MAX_SESSION_MS) {{
                     disconnectSession("接続開始から10分が経過したため、サーバーとの通信を終了しました。");
@@ -568,6 +574,7 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
             function recordActivity() {{
                 if (targetWin._adminExempt) {{
                     targetWin._lastActivityTime = Date.now();
+                    targetWin._sessionStartTime = Date.now();
                     return;
                 }}
                 if (checkTimeouts()) return;
@@ -591,13 +598,32 @@ def render_client_idle_watchdog(is_admin_exempt: bool = False):
 
             if (isAdminExempt) {{
                 targetWin._adminExempt = true;
+                targetWin._isTimedOut = false;
                 targetWin._lastActivityTime = Date.now();
                 targetWin._sessionStartTime = Date.now();
                 if (targetWin._watchdogInterval) {{
                     targetWin.clearInterval(targetWin._watchdogInterval);
                     targetWin._watchdogInterval = null;
                 }}
+                if (!targetWin._adminKeepAliveInterval) {{
+                    const pingAdminHealth = function() {{
+                        if (!targetWin._adminExempt) return;
+                        targetWin._lastActivityTime = Date.now();
+                        targetWin._sessionStartTime = Date.now();
+                        try {{
+                            const healthUrl = new URL('_stcore/health', targetWin.location.href).toString();
+                            targetWin.fetch(healthUrl, {{ method: 'GET', cache: 'no-store', credentials: 'same-origin' }}).catch(function() {{}});
+                        }} catch (e) {{}}
+                    }};
+                    pingAdminHealth();
+                    targetWin._adminKeepAliveInterval = targetWin.setInterval(pingAdminHealth, 45000);
+                }}
                 return;
+            }}
+
+            if (targetWin._adminKeepAliveInterval) {{
+                targetWin.clearInterval(targetWin._adminKeepAliveInterval);
+                targetWin._adminKeepAliveInterval = null;
             }}
 
             if (targetWin._adminExempt) {{
@@ -886,6 +912,9 @@ def clamp_session_int(key, min_val, max_val, default_val):
 
 def set_admin_answer_state(tid, q_k, val):
     int_val = int(val)
+    max_opt_limit = int(load_global_config().get("num_options", 9))
+    if int_val < 1 or int_val > max_opt_limit:
+        int_val = 1
     st.session_state[f"ans_{tid}_{q_k}"] = int_val
     st.session_state[f"ans_radio_{tid}_{q_k}"] = int_val
     st.session_state[f"ans_text_{tid}_{q_k}"] = str(int_val)
@@ -1111,96 +1140,6 @@ def clear_image_session_cache():
             if mk in st.session_state:
                 del st.session_state[mk]
 
-# --- テスト設定CSV エクスポート・インポート用関数 ---
-def export_test_settings_csv(test_id):
-    t_cfg = load_test_config(test_id)
-    max_q = int(t_cfg.get("max_questions", 37))
-    total_sc = int(t_cfg.get("total_score", 100))
-    ans_dict = load_answer_key(test_id, max_q)
-    pts_dict = load_points_key(test_id, max_q)
-    sections_list = load_sections_config(test_id)
-    rules_list = load_special_rules(test_id)
-
-    rows = []
-    rows.append({"種別": "CONFIG", "項目1": "基本設定", "項目2": max_q, "項目3": total_sc, "項目4": ""})
-    for sec in sections_list:
-        rows.append({"種別": "SECTION", "項目1": sec.get("name", ""), "項目2": sec.get("start", 1), "項目3": sec.get("end", 1), "項目4": ""})
-    for r in rules_list:
-        r_type = r.get("type", "range")
-        if r_type == "range":
-            rows.append({"種別": "RULE", "項目1": "range", "項目2": r.get("start", 1), "項目3": r.get("end", 1), "項目4": r.get("points", 0)})
-        else:
-            rows.append({"種別": "RULE_JSON", "項目1": json.dumps(r, ensure_ascii=False), "項目2": "", "項目3": "", "項目4": ""})
-    for i in range(1, max_q + 1):
-        q_k = f"Q{i}"
-        rows.append({"種別": "QUESTION", "項目1": q_k, "項目2": ans_dict.get(q_k, 1), "項目3": pts_dict.get(q_k, 2), "項目4": ""})
-
-    df_out = pd.DataFrame(rows)
-    return df_out.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
-
-def import_test_settings_csv(uploaded_csv, target_test_id):
-    try:
-        try:
-            df_in = pd.read_csv(uploaded_csv, encoding="utf-8-sig")
-        except Exception:
-            uploaded_csv.seek(0)
-            df_in = pd.read_csv(uploaded_csv, encoding="cp932")
-
-        if "種別" not in df_in.columns:
-            return False, "CSVの形式が正しくありません（「種別」列が見つかりません）。"
-
-        max_q = 37
-        total_sc = 100
-        new_sections = []
-        new_rules = []
-        new_ans = {}
-        new_pts = {}
-
-        for _, row in df_in.iterrows():
-            r_kind = str(row.get("種別", "")).strip()
-            v1 = row.get("項目1", "")
-            v2 = row.get("項目2", "")
-            v3 = row.get("項目3", "")
-            v4 = row.get("項目4", "")
-
-            if r_kind == "CONFIG":
-                if pd.notna(v2) and str(v2).strip() != "":
-                    max_q = int(float(v2))
-                if pd.notna(v3) and str(v3).strip() != "":
-                    total_sc = int(float(v3))
-            elif r_kind == "SECTION":
-                new_sections.append({"name": str(v1).strip(), "start": int(float(v2)), "end": int(float(v3))})
-            elif r_kind == "RULE":
-                if str(v1).strip() == "range":
-                    new_rules.append({"type": "range", "start": int(float(v2)), "end": int(float(v3)), "points": int(float(v4))})
-            elif r_kind == "RULE_JSON":
-                new_rules.append(json.loads(str(v1)))
-            elif r_kind == "QUESTION":
-                q_str = str(v1).strip().upper()
-                if not q_str.startswith("Q"):
-                    q_str = f"Q{int(float(q_str))}"
-                new_ans[q_str] = int(float(v2)) if pd.notna(v2) and str(v2).strip() != "" else 1
-                new_pts[q_str] = int(float(v3)) if pd.notna(v3) and str(v3).strip() != "" else 0
-
-        if not new_ans:
-            return False, "設問データ（QUESTION行）がCSV内に見つかりませんでした。"
-
-        q_nums = [int(k.replace("Q", "")) for k in new_ans.keys() if k.replace("Q", "").isdigit()]
-        if q_nums:
-            max_q = max(max_q, max(q_nums))
-
-        save_test_config(target_test_id, max_q, total_sc)
-        save_sections_config(target_test_id, new_sections)
-        save_special_rules(target_test_id, new_rules)
-        save_answer_key(target_test_id, new_ans)
-        save_points_key(target_test_id, new_pts)
-
-        st.session_state[f"force_reload_{target_test_id}"] = True
-
-        return True, f"✅ CSVから TEST ID [{target_test_id}] の設定（全{max_q}問・満点{total_sc}点）を読み込みました！"
-    except Exception as e:
-        return False, f"CSV読み込みエラー: {e}"
-
 # --- 生徒成績データの読み書き・管理関数（1人1ファイル個別保存方式） ---
 def _read_single_csv_file(filepath):
     try:
@@ -1401,7 +1340,7 @@ def reset_all_academic_year_data():
     for filepath in [ANSWER_KEY_FILE, POINTS_KEY_FILE, TEST_CONFIG_FILE, RULES_KEY_FILE, SECTIONS_KEY_FILE]:
         if os.path.exists(filepath):
             os.remove(filepath)
-    keys_to_clear = [k for k in st.session_state.keys() if k.startswith(("ans_", "pts_", "sec_", "num_sec_", "cfg_", "prev_target_test_id", "force_reload_"))]
+    keys_to_clear = [k for k in st.session_state.keys() if k.startswith(("ans_", "pts_", "sec_", "num_sec_", "cfg_", "prev_target_test_id", "force_reload_", "bulk_pts_", "copy_"))]
     for k in keys_to_clear:
         del st.session_state[k]
 
@@ -3231,26 +3170,57 @@ elif mode == "管理者用":
             loaded_secs = load_sections_config(target_tid)
             sync_sections_to_session(target_tid, loaded_secs, max(1, min(saved_max_q, MAX_Q)))
 
-        with st.expander("📤 / 📥 テスト設定のCSVエクスポート・インポート", expanded=False):
-            c_csv1, c_csv2 = st.columns(2)
-            with c_csv1:
-                st.download_button(
-                    label=f"📥 TEST ID [{target_tid}] の設定をCSV出力",
-                    data=export_test_settings_csv(target_tid),
-                    file_name=f"test_config_{target_tid}.csv",
-                    mime="text/csv",
-                    use_container_width=True
-                )
-            with c_csv2:
-                up_cfg_csv = st.file_uploader("設定CSVを読み込む", type=["csv"], key=f"cfg_csv_up_{target_tid}")
-                if up_cfg_csv is not None:
-                    if st.button("CSVの設定を反映する", key=f"btn_imp_cfg_{target_tid}"):
-                        ok_cfg, msg_cfg = import_test_settings_csv(up_cfg_csv, target_tid)
-                        if ok_cfg:
-                            st.success(msg_cfg)
-                            st.rerun()
-                        else:
-                            st.error(msg_cfg)
+        other_reg_ids = [tid for tid in reg_ids if tid != target_tid]
+        with st.expander("📋 他のテストIDから設定を直接読み込む（コピーする）", expanded=False):
+            if not other_reg_ids:
+                st.info("コピー元として選択できる他の登録済み TEST ID がまだありません。")
+            else:
+                st.caption("登録済みの他の TEST ID を選んでボタンを押すと、出題数・テスト満点・大問区分・特殊採点ルール・各問の配点を現在の TEST ID に直接コピーして反映します。")
+                c_cp1, c_cp2 = st.columns([1.8, 2.2])
+                with c_cp1:
+                    src_tid = st.selectbox(
+                        "コピー元の TEST ID を選択",
+                        options=other_reg_ids,
+                        key=f"copy_src_tid_{target_tid}"
+                    )
+                with c_cp2:
+                    copy_with_answers = st.checkbox(
+                        "正答（解答番号）も一緒にコピーする",
+                        value=False,
+                        key=f"copy_with_ans_{target_tid}"
+                    )
+                if st.button(f"📥 TEST ID [{src_tid}] の設定を [{target_tid}] にコピーして反映", type="secondary", use_container_width=True, key=f"btn_copy_tid_{target_tid}"):
+                    src_cfg = load_test_config(src_tid)
+                    cp_max_q = max(1, min(int(src_cfg.get("max_questions", 37)), MAX_Q))
+                    cp_total_score = int(src_cfg.get("total_score", 100))
+                    cp_sections = load_sections_config(src_tid)
+                    cp_rules = load_special_rules(src_tid)
+                    cp_pts = load_points_key(src_tid, MAX_Q)
+
+                    st.session_state[f"cfg_max_q_{target_tid}"] = cp_max_q
+                    st.session_state[f"cfg_total_score_{target_tid}"] = cp_total_score
+                    sync_sections_to_session(target_tid, cp_sections, cp_max_q)
+                    save_special_rules(target_tid, cp_rules)
+
+                    for qi in range(1, MAX_Q + 1):
+                        qk = f"Q{qi}"
+                        st.session_state[f"pts_{target_tid}_{qk}"] = int(cp_pts.get(qk, 2))
+
+                    if copy_with_answers:
+                        cp_ans = load_answer_key(src_tid, MAX_Q)
+                        for qi in range(1, MAX_Q + 1):
+                            qk = f"Q{qi}"
+                            set_admin_answer_state(target_tid, qk, cp_ans.get(qk, 1))
+
+                    st.session_state[f"copy_done_msg_{target_tid}"] = (
+                        f"✅ TEST ID [{src_tid}] から設定（出題数 {cp_max_q}問・満点 {cp_total_score}点・大問区分・特殊ルール・配点"
+                        + ("・正答" if copy_with_answers else "")
+                        + "）をコピーして反映しました！内容を確認して下の「一括保存」を押してください。"
+                    )
+                    st.rerun()
+
+            if f"copy_done_msg_{target_tid}" in st.session_state:
+                st.success(st.session_state.pop(f"copy_done_msg_{target_tid}"))
 
         with st.expander("✨ AI（Gemini）で模範解答画像から正答を自動読み取り", expanded=False):
             if not saved_gemini_key:
@@ -3277,11 +3247,13 @@ elif mode == "管理者用":
         st.markdown("---")
         st.subheader(f"1. 基本設定（TEST ID: {target_tid}）")
         clamp_session_int(f"cfg_max_q_{target_tid}", 1, MAX_Q, saved_max_q)
+        if f"cfg_total_score_{target_tid}" not in st.session_state:
+            st.session_state[f"cfg_total_score_{target_tid}"] = saved_total_score
         c_cfg1, c_cfg2 = st.columns(2)
         with c_cfg1:
             edit_max_q = st.number_input("出題数（問）", min_value=1, max_value=MAX_Q, key=f"cfg_max_q_{target_tid}")
         with c_cfg2:
-            edit_total_score = st.number_input("テスト満点（点）", min_value=1, max_value=1000, value=saved_total_score, key=f"cfg_total_score_{target_tid}")
+            edit_total_score = st.number_input("テスト満点（点）", min_value=1, max_value=1000, key=f"cfg_total_score_{target_tid}")
 
         st.markdown("---")
         st.subheader("2. 大問区分（小計・レーダーチャート用）")
@@ -3358,47 +3330,125 @@ elif mode == "管理者用":
 
         st.markdown("---")
         st.subheader("4. 各設問の正答・配点設定")
+
+        clamp_session_int(f"bulk_pts_start_{target_tid}", 1, int(edit_max_q), 1)
+        clamp_session_int(f"bulk_pts_end_{target_tid}", 1, int(edit_max_q), min(5, int(edit_max_q)))
+        if f"bulk_pts_start_{target_tid}" not in st.session_state:
+            st.session_state[f"bulk_pts_start_{target_tid}"] = 1
+        if f"bulk_pts_end_{target_tid}" not in st.session_state:
+            st.session_state[f"bulk_pts_end_{target_tid}"] = min(5, int(edit_max_q))
+        if f"bulk_pts_val_{target_tid}" not in st.session_state:
+            st.session_state[f"bulk_pts_val_{target_tid}"] = 2
+
+        with st.container(border=True):
+            st.markdown("**📌 配点をまとめて設定する（範囲一括変更）**")
+            bp1, bp2, bp3, bp4 = st.columns([1.1, 1.1, 1.1, 1.7])
+            with bp1:
+                bulk_start_q = st.number_input(
+                    "開始問",
+                    min_value=1,
+                    max_value=int(edit_max_q),
+                    key=f"bulk_pts_start_{target_tid}"
+                )
+            with bp2:
+                bulk_end_q = st.number_input(
+                    "終了問",
+                    min_value=1,
+                    max_value=int(edit_max_q),
+                    key=f"bulk_pts_end_{target_tid}"
+                )
+            with bp3:
+                bulk_pts_val = st.number_input(
+                    "配点（点）",
+                    min_value=0,
+                    max_value=100,
+                    key=f"bulk_pts_val_{target_tid}"
+                )
+            with bp4:
+                st.markdown("<div style='height: 1.75rem;'></div>", unsafe_allow_html=True)
+                if st.button(
+                    f"問{int(bulk_start_q)}〜問{int(bulk_end_q)}の配点を一括反映",
+                    type="secondary",
+                    use_container_width=True,
+                    key=f"btn_bulk_pts_{target_tid}"
+                ):
+                    if int(bulk_start_q) > int(bulk_end_q):
+                        st.error("開始問は終了問以下の番号を指定してください。")
+                    else:
+                        for q_idx in range(int(bulk_start_q), int(bulk_end_q) + 1):
+                            st.session_state[f"pts_{target_tid}_Q{q_idx}"] = int(bulk_pts_val)
+                        st.session_state[f"bulk_pts_msg_{target_tid}"] = f"✅ 問{int(bulk_start_q)} 〜 問{int(bulk_end_q)} の配点を {int(bulk_pts_val)} 点に一括更新しました！"
+                        st.rerun()
+
+            if f"bulk_pts_msg_{target_tid}" in st.session_state:
+                st.success(st.session_state.pop(f"bulk_pts_msg_{target_tid}"))
+
         spec_covered_qs = set()
         for r_item in current_rules:
             spec_covered_qs.update(get_rule_question_numbers(r_item))
 
-        ans_options_admin = list(range(0, NUM_OPTS + 1))
-        edited_ans_dict = {}
-        edited_pts_dict = {}
+        ans_options_admin = list(range(1, NUM_OPTS + 1))
 
         for i in range(1, int(edit_max_q) + 1):
             q_k = f"Q{i}"
-            curr_a = int(st.session_state.get(f"ans_{target_tid}_{q_k}", 1))
-            if curr_a not in ans_options_admin:
-                curr_a = 1
-            curr_p = int(st.session_state.get(f"pts_{target_tid}_{q_k}", 2))
+            r_key = f"ans_radio_{target_tid}_{q_k}"
+            p_key = f"pts_{target_tid}_{q_k}"
+            if r_key not in st.session_state or st.session_state[r_key] not in ans_options_admin:
+                fallback_a = int(st.session_state.get(f"ans_{target_tid}_{q_k}", 1))
+                st.session_state[r_key] = fallback_a if fallback_a in ans_options_admin else 1
+            if p_key not in st.session_state:
+                st.session_state[p_key] = 2
 
-            ac1, ac2, ac3 = st.columns([0.8, 3.2, 1.2])
-            ac1.markdown(f"**{q_k}**" + (" 🔒" if i in spec_covered_qs else ""))
-            picked_a = ac2.radio(
-                f"{q_k} 正答",
-                options=ans_options_admin,
-                index=ans_options_admin.index(curr_a),
-                horizontal=True,
-                key=f"ans_radio_{target_tid}_{q_k}",
-                label_visibility="collapsed"
-            )
-            st.session_state[f"ans_{target_tid}_{q_k}"] = int(picked_a)
-            edited_ans_dict[q_k] = int(picked_a)
+        with st.form(key=f"admin_questions_form_{target_tid}"):
+            for i in range(1, int(edit_max_q) + 1):
+                q_k = f"Q{i}"
+                r_key = f"ans_radio_{target_tid}_{q_k}"
+                p_key = f"pts_{target_tid}_{q_k}"
 
-            if i in spec_covered_qs:
-                ac3.caption("特殊ルール配点")
-                edited_pts_dict[q_k] = 0
-            else:
-                picked_p = ac3.number_input(
-                    f"{q_k} 配点",
-                    min_value=0,
-                    max_value=100,
-                    value=curr_p,
-                    key=f"pts_{target_tid}_{q_k}",
+                ac1, ac2, ac3 = st.columns([0.8, 3.2, 1.2])
+                ac1.markdown(f"**{q_k}**" + (" 🔒" if i in spec_covered_qs else ""))
+                ac2.radio(
+                    f"{q_k} 正答",
+                    options=ans_options_admin,
+                    horizontal=True,
+                    key=r_key,
                     label_visibility="collapsed"
                 )
-                edited_pts_dict[q_k] = int(picked_p)
+
+                if i in spec_covered_qs:
+                    ac3.caption("特殊ルール配点")
+                else:
+                    ac3.number_input(
+                        f"{q_k} 配点",
+                        min_value=0,
+                        max_value=100,
+                        key=p_key,
+                        label_visibility="collapsed"
+                    )
+
+            st.markdown("---")
+            submitted_admin_cfg = st.form_submit_button(
+                f"💾 TEST ID [{target_tid}] の設定を一括保存する",
+                type="primary",
+                use_container_width=True
+            )
+
+        edited_ans_dict = {}
+        edited_pts_dict = {}
+        for i in range(1, int(edit_max_q) + 1):
+            q_k = f"Q{i}"
+            r_key = f"ans_radio_{target_tid}_{q_k}"
+            p_key = f"pts_{target_tid}_{q_k}"
+            picked_a = int(st.session_state.get(r_key, 1))
+            if picked_a not in ans_options_admin:
+                picked_a = 1
+            st.session_state[f"ans_{target_tid}_{q_k}"] = picked_a
+            edited_ans_dict[q_k] = picked_a
+
+            if i in spec_covered_qs:
+                edited_pts_dict[q_k] = 0
+            else:
+                edited_pts_dict[q_k] = int(st.session_state.get(p_key, 2))
 
         normal_sum = sum(v for k, v in edited_pts_dict.items() if int(k.replace("Q", "")) not in spec_covered_qs)
         rule_sum = sum(get_rule_max_points(r) for r in current_rules)
@@ -3409,12 +3459,16 @@ elif mode == "管理者用":
         else:
             st.warning(f"⚠️ 配点合計: **{calc_total} 点**（設定満点 {edit_total_score} 点と {calc_total - int(edit_total_score):+d} 点の差があります）")
 
-        if st.button(f"💾 TEST ID [{target_tid}] の設定を一括保存する", type="primary", use_container_width=True):
+        if submitted_admin_cfg:
             save_test_config(target_tid, int(edit_max_q), int(edit_total_score))
             save_sections_config(target_tid, edited_sections)
             save_answer_key(target_tid, edited_ans_dict)
             save_points_key(target_tid, edited_pts_dict)
-            st.success(f"✅ TEST ID [{target_tid}] の設定を保存しました！")
+            st.session_state[f"save_done_msg_{target_tid}"] = f"✅ TEST ID [{target_tid}] の設定を一括保存しました！"
+            st.rerun()
+
+        if f"save_done_msg_{target_tid}" in st.session_state:
+            st.success(st.session_state.pop(f"save_done_msg_{target_tid}"))
 
     with tab_adm2:
         st.subheader("🗂️ 保存済み生徒採点データの確認・削除")
